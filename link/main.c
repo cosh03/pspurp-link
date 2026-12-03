@@ -157,15 +157,24 @@ static int power_cb(int unknown, int flags, void *arg) {
 	(void)unknown; (void)arg;
 	pw_flags = flags;
 	pw_events++;
+	if (!(flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH | PSP_POWER_CB_RESUMING | PSP_POWER_CB_RESUME_COMPLETE)))
+		logf_("power: callback flags %08X (event %d)", flags, pw_events);
 	if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY | PSP_POWER_CB_POWER_SWITCH)) {
-		pw_quiet = 1;   /* first: no log file / USB writes from now on */
 		if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) pw_susp = 1;
 		if (!pw_down) {
+			/* observable before anything stops: the line goes to the PC (stdout channel, still linked) and is
+			 * appended to link.log now (open + write + close, as the launcher does in its callback) */
+			char l[120];
+			fmt(l, sizeof l, "power: callback flags %08X (suspend side, events %d): stopping usb (state %03X)", flags, pw_events, sceUsbGetState());
+			logf_("%s", l);   /* -> PC while pw_quiet is 0 */
+			log_flush();
+			pw_quiet = 1;   /* no log file / USB writes from now on */
 			pw_switch_t = now_ms() | 1;
 			pw_down = 1;
 			if (g_cfg.usb && usb_on) link_usb_down(pw_stop_txt, sizeof pw_stop_txt);   /* [USB] inside [POWER] */
 			else fmt(pw_stop_txt, sizeof pw_stop_txt, "usb %s: nothing stopped", g_cfg.usb ? "already down" : "off");
 		}
+		pw_quiet = 1;
 		logf_("power: callback flags %08X (suspend side): %s", flags, pw_stop_txt);
 	}
 	if (flags & PSP_POWER_CB_RESUMING) logf_("power: callback flags %08X (resuming)", flags);
