@@ -1,7 +1,7 @@
 # pspurp-link transfer engine (xfer)
 
 Fast, safe batch file transfer PC <-> PSP over the pspurp-link USB cable. PC library:
-`~/pspurp/pspurp/core/psplink_transfer.py` (fake PSP for tests: `psplink_fake.py`). HW test: `tools/xfer-hwtest.py`.
+the PSPURP app's `pspurp/core/psplink_transfer.py` ([cosh03/pspurp](https://github.com/cosh03/pspurp)) (fake PSP for tests: `psplink_fake.py`). HW test: `tools/xfer-hwtest.py`.
 
 ## Path of the bytes
 

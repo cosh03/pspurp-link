@@ -20,11 +20,11 @@ import time
 import zlib
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / "pspurp"))
+sys.path.insert(0, os.environ.get("PSPURP_APP", str(Path.home() / "pspurp")))   # the PSPURP app checkout
 from pspurp.core import psplink_transfer as pt  # noqa: E402
 from pspurp.core.errors import Cancelled  # noqa: E402
 
-WORK = Path(os.environ.get("XFER_WORK", Path.home() / "psp-easyrpg" / "xfer-testdata"))   # on disk (/tmp is RAM)
+WORK = Path(os.environ.get("XFER_WORK", Path.home() / ".cache" / "pspurp-xfer-testdata"))   # on disk (/tmp is RAM)
 
 
 def data(name: str, size: int, seed: int) -> Path:

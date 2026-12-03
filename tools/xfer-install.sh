@@ -3,7 +3,8 @@
 # restart the shared relay (devhost.sh), copy out/pspurp_link.prx to the card and restart the launcher so it
 # loads the new link. Hold the PSP lock (psp-lock acquire <you>) first. RELAY_ONLY=1 skips the card.
 set -e
-R=$(cd "$(dirname "$0")/.." && pwd); H=$HOME/psp-easyrpg/psplink-host
+R=$(cd "$(dirname "$0")/.." && pwd); [ -f "$R/local.env" ] && . "$R/local.env"
+H=${PSP_HOST_TOOLS:?set PSP_HOST_TOOLS in local.env (folder with usbhostfs_pc, devhost.sh, pspcmd.sh)}
 make -s -C "$R/host/usbhostfs_pc"
 [ -f "$H/usbhostfs_pc.psplink-orig" ] || cp "$H/usbhostfs_pc" "$H/usbhostfs_pc.psplink-orig"
 if ! cmp -s "$R/host/usbhostfs_pc/usbhostfs_pc" "$H/usbhostfs_pc"; then

@@ -1,4 +1,4 @@
-/* pspurp-link: a minimal PSPLink replacement for PSPURP developer mode. BSD (see LICENSE.psplink for the
+/* pspurp-link: a minimal PSPLink replacement for PSPURP developer mode. BSD (see LICENSE for the
  * PSPLink-derived files usb_hostfs.c, host_driver.c, usbhostfs.h, usbasync.h, kmode.S, exception_asm.S). */
 #ifndef PSPURP_LINK_H
 #define PSPURP_LINK_H

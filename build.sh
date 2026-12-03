@@ -2,7 +2,8 @@
 # build host: link PRX, bootstrap EBOOT, crashtest PRX -> out/
 set -e
 cd "$(dirname "$0")"
-export PSPDEV=${PSPDEV:-$HOME/psp-easyrpg/tc/pspdev}; export PATH=$PSPDEV/bin:$PATH
+[ -f local.env ] && . ./local.env
+export PSPDEV=${PSPDEV:-/usr/local/pspdev}; export PATH=$PSPDEV/bin:$PATH
 mkdir -p out
 (cd link && make -s clean >/dev/null; make -s $@) && cp link/pspurp_link.prx out/
 (cd boot && rm -f PARAM.SFO EBOOT.PBP *.o *.prx *.elf; make -s release) && cp boot/EBOOT.PBP out/
