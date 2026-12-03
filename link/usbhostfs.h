@@ -76,8 +76,20 @@ enum HostFsCommands
 	HOSTFS_CMD_RENAME  = 0x8FFC000F,
 	HOSTFS_CMD_CHDIR   = 0x8FFC0010,
 	HOSTFS_CMD_IOCTL   = 0x8FFC0011,
-	HOSTFS_CMD_DEVCTL  = 0x8FFC0012
+	HOSTFS_CMD_DEVCTL  = 0x8FFC0012,
+	/* pspurp-link tunnel (xfer engine <-> a TCP client on the PC, port base+8). Unknown to stock PSPLink. */
+	HOSTFS_CMD_TUN_RECV = 0x8FFC0020,   /* PC -> PSP: up to maxlen bytes of the client's stream */
+	HOSTFS_CMD_TUN_SEND = 0x8FFC0021,   /* PSP -> PC: extralen bytes for the client */
 };
+
+/* TUN_RECV res: >= 0 bytes that follow (extralen), or one of these */
+#define TUN_NOCLIENT  (-1)   /* nobody on the tunnel port */
+#define TUN_EOF       (-2)   /* the client closed (or a new client replaced it): end of this session */
+#define TUN_PORT_OFS  8      /* tunnel TCP port = base port (10000) + 8 */
+#define TUN_WAKE_CHAN 4      /* async channel: the PC sends 'T' here when a tunnel client connects */
+#define TUN_MAX_RECV  (1024*1024)
+
+
 
 struct HostFsTimeStamp
 {
@@ -349,6 +361,32 @@ struct BulkCommand
 	uint32_t magic;
 	uint32_t channel;
 	uint32_t size;
+} __attribute__((packed));
+
+struct HostFsTunRecvCmd
+{
+	struct HostFsCmd cmd;
+	int32_t maxlen;
+	int32_t timeout_ms;   /* wait at most this long for the first byte */
+} __attribute__((packed));
+
+struct HostFsTunRecvResp
+{
+	struct HostFsCmd cmd;
+	int32_t res;
+	uint32_t gen;         /* client generation (changes with every new client) */
+} __attribute__((packed));
+
+struct HostFsTunSendCmd
+{
+	struct HostFsCmd cmd;
+	uint32_t gen;         /* only delivered if this is still the current client */
+} __attribute__((packed));
+
+struct HostFsTunSendResp
+{
+	struct HostFsCmd cmd;
+	int32_t res;
 } __attribute__((packed));
 
 #ifndef PC_SIDE

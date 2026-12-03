@@ -4,3 +4,5 @@ out/
 *.prx
 *.PBP
 PARAM.SFO
+host/usbhostfs_pc/usbhostfs_pc
+host/usbhostfs_pc/*.o

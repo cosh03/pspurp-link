@@ -2024,6 +2024,156 @@ int handle_devctl(libusb_device_handle *dev, struct HostFsDevctlCmd *cmd, int cm
 	return ret;
 }
 
+/* ---- pspurp-link tunnel: one TCP client on port base+8 <-> the PSP's xfer engine (TUN_RECV / TUN_SEND) ----
+   The USB thread serves both commands while holding g_tunmtx, so the accept thread can replace/close the
+   client safely. A new client replaces the old one: the PSP's next TUN_RECV gets TUN_EOF (end of the old
+   session), then the new stream. On every accept the PC sends 'T' on async channel TUN_WAKE_CHAN. */
+#include <poll.h>
+static pthread_mutex_t g_tunmtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_tunsrv = -1, g_tuncli = -1, g_tun_eof = 0;
+static uint32_t g_tungen = 0;
+
+static void tun_drop_client_locked(void)
+{
+	if(g_tuncli >= 0) { close(g_tuncli); g_tuncli = -1; }
+}
+
+static void tun_wake(void)
+{
+	char b[sizeof(struct AsyncCommand) + 1];
+	struct AsyncCommand *c = (struct AsyncCommand *) b;
+	c->magic = LE32(ASYNC_MAGIC);
+	c->channel = LE32(TUN_WAKE_CHAN);
+	b[sizeof(struct AsyncCommand)] = 'T';
+	if(usbhdr) euid_usb_bulk_write(usbhdr, 0x3, b, sizeof(b), 1000);
+}
+
+void *tun_thread(void *arg)
+{
+	(void) arg;
+	for(;;)
+	{
+		struct sockaddr_in client;
+		socklen_t size = sizeof(client);
+		int fd = accept(g_tunsrv, (struct sockaddr *) &client, &size);
+		if(fd < 0) { if(errno == EINTR) continue; perror("tunnel accept"); sleep(1); continue; }
+		int flag = 1, big = 4 * 1024 * 1024;
+		setsockopt(fd, SOL_TCP, TCP_NODELAY, &flag, sizeof(flag));
+		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
+		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
+		struct timeval tv = { 10, 0 };
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		pthread_mutex_lock(&g_tunmtx);
+		if(g_tuncli >= 0) { tun_drop_client_locked(); g_tun_eof = 1; }
+		g_tuncli = fd;
+		g_tungen++;
+		pthread_mutex_unlock(&g_tunmtx);
+		printf("Tunnel client connected (gen %u)\n", g_tungen);
+		tun_wake();
+	}
+	return NULL;
+}
+
+/* the PSP went away (unplug, sleep, reboot): the client's session is over */
+static void tun_device_gone(void)
+{
+	pthread_mutex_lock(&g_tunmtx);
+	if(g_tuncli >= 0) printf("Tunnel client dropped (PSP disconnected)\n");
+	tun_drop_client_locked();
+	g_tun_eof = 0;
+	pthread_mutex_unlock(&g_tunmtx);
+}
+
+int handle_tun_recv(libusb_device_handle *dev, struct HostFsTunRecvCmd *cmd, int cmdlen)
+{
+	static char block[TUN_MAX_RECV];
+	struct HostFsTunRecvResp resp;
+	int n = 0, ret;
+
+	memset(&resp, 0, sizeof(resp));
+	resp.cmd.magic = LE32(HOSTFS_MAGIC);
+	resp.cmd.command = LE32(HOSTFS_CMD_TUN_RECV);
+	if(cmdlen != sizeof(struct HostFsTunRecvCmd))
+	{
+		fprintf(stderr, "Error, invalid tun_recv command size %d\n", cmdlen);
+		return -1;
+	}
+	int maxlen = LE32(cmd->maxlen), tmo = LE32(cmd->timeout_ms);
+	if(maxlen < 0) maxlen = 0;
+	if(maxlen > TUN_MAX_RECV) maxlen = TUN_MAX_RECV;
+	if(tmo < 0) tmo = 0;
+	if(tmo > 1000) tmo = 1000;
+
+	pthread_mutex_lock(&g_tunmtx);
+	if(g_tun_eof) { g_tun_eof = 0; n = TUN_EOF; }
+	else if(g_tuncli < 0) n = TUN_NOCLIENT;
+	else
+	{
+		struct pollfd pfd = { g_tuncli, POLLIN, 0 };
+		if(poll(&pfd, 1, tmo) > 0)
+		{
+			while(n < maxlen)
+			{
+				int r = recv(g_tuncli, block + n, maxlen - n, MSG_DONTWAIT);
+				if(r > 0) { n += r; continue; }
+				if(r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+				{
+					/* client closed: deliver what we have, EOF on the next call */
+					tun_drop_client_locked();
+					if(n == 0) n = TUN_EOF; else g_tun_eof = 1;
+				}
+				break;
+			}
+		}
+	}
+	resp.gen = LE32(g_tungen);
+	pthread_mutex_unlock(&g_tunmtx);
+
+	resp.res = LE32(n);
+	resp.cmd.extralen = LE32(n > 0 ? n : 0);
+	ret = euid_usb_bulk_write(dev, 0x2, (char *) &resp, sizeof(resp), 10000);
+	if(ret != sizeof(resp)) return -1;
+	if(n > 0)
+	{
+		ret = euid_usb_bulk_write(dev, 0x2, block, n, 10000);
+		if(ret != n) return -1;
+	}
+	return 0;
+}
+
+int handle_tun_send(libusb_device_handle *dev, struct HostFsTunSendCmd *cmd, int cmdlen)
+{
+	static char block[TUN_MAX_RECV];
+	struct HostFsTunSendResp resp;
+	int len = LE32(cmd->cmd.extralen), ret;
+
+	memset(&resp, 0, sizeof(resp));
+	resp.cmd.magic = LE32(HOSTFS_MAGIC);
+	resp.cmd.command = LE32(HOSTFS_CMD_TUN_SEND);
+	if(cmdlen != sizeof(struct HostFsTunSendCmd) || len < 0 || len > TUN_MAX_RECV)
+	{
+		fprintf(stderr, "Error, invalid tun_send command (%d, %d)\n", cmdlen, len);
+		return -1;
+	}
+	if(len > 0)
+	{
+		ret = euid_usb_bulk_read(dev, 0x81, block, len, 10000);
+		if(ret != len) { fprintf(stderr, "Error reading tun_send data %d/%d\n", ret, len); return -1; }
+	}
+	pthread_mutex_lock(&g_tunmtx);
+	if(g_tuncli < 0 || LE32(cmd->gen) != g_tungen) resp.res = LE32(TUN_NOCLIENT);
+	else if(len > 0 && fixed_write(g_tuncli, block, len) != len)
+	{
+		tun_drop_client_locked();
+		g_tun_eof = 1;
+		resp.res = LE32(TUN_EOF);
+	}
+	else resp.res = LE32(len);
+	pthread_mutex_unlock(&g_tunmtx);
+	ret = euid_usb_bulk_write(dev, 0x2, (char *) &resp, sizeof(resp), 10000);
+	return ret == sizeof(resp) ? 0 : -1;
+}
+
 libusb_device_handle *wait_for_device(void)
 {
 	libusb_device **devs;
@@ -2204,6 +2354,16 @@ void do_hostfs(struct HostFsCmd *cmd, int readlen)
 								   fprintf(stderr, "Error in devctl command\n");
 							   }
 							   break;
+		case HOSTFS_CMD_TUN_RECV: if(handle_tun_recv(usbhdr, (struct HostFsTunRecvCmd *) cmd, readlen) < 0)
+							   {
+								   fprintf(stderr, "Error in tun_recv command\n");
+							   }
+							   break;
+		case HOSTFS_CMD_TUN_SEND: if(handle_tun_send(usbhdr, (struct HostFsTunSendCmd *) cmd, readlen) < 0)
+							   {
+								   fprintf(stderr, "Error in tun_send command\n");
+							   }
+							   break;
 		default: fprintf(stderr, "Error, unknown command %08X\n", cmd->command);
 							 break;
 	};
@@ -2352,6 +2512,7 @@ int start_hostfs(void)
 
 			close_device(usbhdr);
 			usbhdr = NULL;
+			tun_device_gone();
 		}
 
 		close_hostfs();
@@ -3236,6 +3397,8 @@ int main(int argc, char **argv)
 		}
 
 		pthread_create(&thid, NULL, async_thread, NULL);
+		g_tunsrv = make_socket(g_baseport + TUN_PORT_OFS);
+		if(g_tunsrv >= 0) pthread_create(&thid, NULL, tun_thread, NULL);
 		start_hostfs();
 		libusb_exit(usbctx);
 	}
