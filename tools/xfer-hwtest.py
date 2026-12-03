@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path.home() / "pspurp"))
 from pspurp.core import psplink_transfer as pt  # noqa: E402
 from pspurp.core.errors import Cancelled  # noqa: E402
 
-WORK = Path(os.environ.get("XFER_WORK", "/tmp/xfer-hwtest"))
+WORK = Path(os.environ.get("XFER_WORK", Path.home() / "psp-easyrpg" / "xfer-testdata"))   # on disk (/tmp is RAM)
 
 
 def data(name: str, size: int, seed: int) -> Path:
