@@ -28,7 +28,7 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 
 | PC -> PSP | payload | reply |
 |---|---|---|
-| 1 HELLO | u32 version | R_HELLO `{u32 version, chunk, nbufs, flags(1=in launcher)}` + busy path |
+| 1 HELLO | u32 version | R_HELLO `{u32 version(2), chunk, nbufs, flags(1=in launcher), u64 card free, u64 card total, u32 cluster}` + busy path (v1: no space fields) |
 | 2 PUT | `u64 size, u64 offset, u32 crc32, u32 mtime` + path; then exactly size-offset raw bytes | R_RESULT |
 | 3 DELETE | path (flags 1 = recursive tree; refused for `ms0:/X`, `ms0:/PSP/X` and PSPURP's own folders) | R_RESULT (bytes = files removed) |
 | 4 MKDIR | path (mkdir -p) | R_RESULT |
@@ -40,6 +40,7 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 | 10 CLEAN | dir: delete `*.part` below it | R_RESULT (bytes = count) |
 | 11 BYE | - (syncs, ends the session) | R_RESULT |
 | 12 PING | - | R_RESULT |
+| 14 STATFS | - | R_STATFS `{i32 status, u64 free, u64 total, u32 cluster}` (devctl 0x02425818 on ms0:) |
 | 13 CLOCK | empty = read; or `u64 unix(0 keep), i32 tz_min(-100000 keep), i32 dst(-1 keep)`, flags 1 = manual | R_CLOCK `{i32 status, u64 unix, i32 tz_min, i32 dst}` |
 
 R_RESULT `{i32 status, u32 crc, u64 bytes, u32 ms}` + path. R_ENTRY `{i32 status, u32 mode(1=dir), u64 size,
@@ -49,14 +50,23 @@ mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to t
 
 PUT flags: 1 verify CRC32 (zlib), 2 set mtime, 4 no `.part` (write the final name; for a staging folder the
 caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file, 32 `<path>` is known not to exist
-(skip removing it before the rename).
+(skip removing it before the rename), 64 keep the partial file if the session ends mid-file (resume).
 
 ## Safety rules (PSP side)
 
-- PUT writes `<path>.part` (parents created), CRC32 over the whole file (a resumed file re-reads its prefix),
-  close, remove the old `<path>`, rename. CRC or size failure deletes the `.part`; anything that ends the
-  session mid-file (cable out, sleep, PC cancel, new client) closes it and keeps it: the PC resumes it by offset
-  (`.part` size from STAT); a wrong prefix fails the CRC and the PC sends the file again from 0.
+- PUT writes `<path>.part` (parents created) strictly sequentially (no preallocation, no seek past the end;
+  a resume seeks to the current end only), CRC32 over the whole file, close, remove the old `<path>`, rename.
+- Any write failure (CRC, short, card full, I/O error) deletes the `.part`. Anything that ends the session
+  mid-file (cable out, sleep, PC cancel, new client, LoadExec via xfer_stop) closes it and DELETES it, unless
+  the PUT had flag 64 (PC library `resume=True`): then it is kept and the PC resumes it by offset (`.part` size
+  from STAT; a wrong prefix fails the CRC and the file is sent again from 0).
+- The PC library (default `resume=False`) deletes stale `*.part` files in every folder a batch touches before
+  sending, and checks free space first (sizes rounded up to clusters + 1 MiB): nothing is sent if it does not fit.
+- Lost clusters: if the PSP crashes or loses power DURING a write (or a hung LoadExec ends in a power cycle),
+  the FAT driver has already taken clusters that no directory entry owns. The PSP never frees them; only a
+  card check (fsck / chkdsk of the memory stick in USB storage mode, e.g. `fsck.vfat -a` on the partition)
+  gets the space back. Suggested app action: "Check card" (USB storage mode -> fsck -> report freed MB).
+  2026-12-03: 525 MB of lost clusters (one 547 MB chain of 0xFF) on the owner's card after the hangs.
 - Writes go only to `ms0:/` or `ef0:/`, no `..`, <= 230 chars.
 - Busy folder: `pspurpLinkSetBusyPath(path)` (exported by the PSPURPLink library, "" clears) or a link
   argument `busy=<path>` (argv[3+]). Without one, inside a game (no PSPURPLauncher module loaded) the whole

@@ -21,10 +21,10 @@ int usbAsyncReadWithTimeout(unsigned int chan, unsigned char *data, int len, int
 void usbAsyncFlush(unsigned int chan);
 
 #define XF_MAGIC   0x31465850u   /* "PXF1" */
-#define XF_VERSION 1
+#define XF_VERSION 2   /* 2: HELLO carries card space; STATFS; PF_KEEP */
 
-enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK };
-enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK };
+enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK, T_STATFS };
+enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 /* PUT flags */
 #define PF_CRC      0x01   /* crc field is valid: verify */
 #define PF_MTIME    0x02   /* set the file's mtime */
@@ -32,6 +32,7 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK };
 #define PF_READBACK 0x08   /* re-read the file from the card and check the CRC again */
 #define PF_SYNC     0x10   /* sceIoSync after this file */
 #define PF_NEW      0x20   /* the PC knows <path> does not exist: skip removing it before the rename */
+#define PF_KEEP     0x40   /* keep a partial file when the session ends mid-file (resume); default: delete it */
 /* DELETE / MANIFEST flags */
 #define DF_RECURSIVE 0x01
 #define MF_RECURSIVE 0x01
@@ -286,8 +287,14 @@ static struct {
 	char path[240], part[248];
 } put;
 
-static void put_abort(void) {   /* session ended mid-file: keep the .part (resume by offset) */
-	if (put.active && put.fd >= 0) { wflush(); sceIoClose(put.fd); }
+/* the file being written (.part, or the final name with PF_NOPART) */
+static const char *put_tmp(void) { return (put.flags & PF_NOPART) ? put.path : put.part; }
+/* session ended mid-file (cancel, link lost, sleep, LoadExec): close it and delete it, so no half file holds
+ * card space; with PF_KEEP the PC wants to resume it by offset later */
+static void put_abort(void) {
+	if (!put.active) return;
+	if (put.fd >= 0) { if (put.flags & PF_KEEP) wflush(); sceIoClose(put.fd); }
+	if (!(put.flags & PF_KEEP) && put.path[0]) sceIoRemove(put_tmp());
 	put.active = 0; put.fd = -1;
 }
 static void put_finish(void) {
@@ -303,7 +310,8 @@ static void put_finish(void) {
 		int r = path_crc(tmp, &c, &n);
 		if (r < 0) status = r; else if (n != put.size || ((put.flags & PF_CRC) && c != put.want_crc)) status = XE_CRC;
 	}
-	if (status == XE_CRC || status == XE_SIZE) sceIoRemove(tmp);   /* bad data: never keep it */
+	/* any failure while writing (bad data, card full, I/O error): the half file goes, it only holds space */
+	if (status && status != XE_PATH && status != XE_BUSY && status != XE_RESUME && put.path[0]) sceIoRemove(tmp);
 	if (!status && !(put.flags & PF_NOPART)) {
 		t = now_ms();
 		if (!(put.flags & PF_NEW)) sceIoRemove(put.path);   /* FAT rename does not replace */
@@ -383,6 +391,19 @@ static void put_data(const unsigned char *p, int n) {
 		}
 	}
 	if (!put.left) put_finish();
+}
+
+/* free / total bytes and the cluster size of ms0: (devctl 0x02425818, as the XMB's "free space") */
+struct dgi { unsigned btotal, bfree, unk, ssize, sects; };
+static int card_space(unsigned long long *fr, unsigned long long *tot, unsigned *cl) {
+	struct dgi info; struct dgi *p = &info;
+	memset(&info, 0, sizeof info);
+	int r = sceIoDevctl("ms0:", 0x02425818, &p, sizeof p, NULL, 0);
+	if (r < 0) return r;
+	*cl = info.ssize * info.sects;
+	*fr = (unsigned long long)info.bfree * *cl;
+	*tot = (unsigned long long)info.btotal * *cl;
+	return 0;
 }
 
 /* ---- other commands ---- */
@@ -480,9 +501,19 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 	unsigned t0 = now_ms();
 	switch (h->type) {
 	case T_HELLO: {
-		struct { unsigned version, chunk, nbufs, flags; } __attribute__((packed)) r = { XF_VERSION, chunk, nbufs, in_launcher() ? 1u : 0u };
+		unsigned long long fr = 0, tot = 0; unsigned cl = 0;
+		card_space(&fr, &tot, &cl);
+		struct { unsigned version, chunk, nbufs, flags; unsigned long long free_b, total_b; unsigned cluster; } __attribute__((packed)) r =
+			{ XF_VERSION, chunk, nbufs, in_launcher() ? 1u : 0u, fr, tot, cl };
 		const char *b = g_busy[0] ? g_busy : (in_launcher() ? "" : GAMES_DIR);
 		o_msg(R_HELLO, h->seq, &r, sizeof r, b, strlen(b));
+		o_flush();
+		break; }
+	case T_STATFS: {
+		unsigned long long fr = 0, tot = 0; unsigned cl = 0;
+		int r = card_space(&fr, &tot, &cl);
+		struct { int status; unsigned long long free_b, total_b; unsigned cluster; } __attribute__((packed)) d = { r < 0 ? r : 0, fr, tot, cl };
+		o_msg(R_STATFS, h->seq, &d, sizeof d, NULL, 0);
 		o_flush();
 		break; }
 	case T_PING: o_result(h->seq, 0, 0, 0, 0, NULL); o_flush(); break;
@@ -726,7 +757,7 @@ void xfer_stop(void) {
 	g_quit = 1; g_stop = 1;
 	if (writer_th >= 0) { sceKernelTerminateDeleteThread(writer_th); writer_th = -1; }
 	if (xfer_th >= 0) { sceKernelTerminateDeleteThread(xfer_th); xfer_th = -1; }
-	if (put.active && put.fd >= 0) { sceIoClose(put.fd); put.fd = -1; put.active = 0; }   /* .part kept */
+	put_abort();   /* closed, and deleted unless PF_KEEP */
 	if (sem_free >= 0) { sceKernelDeleteSema(sem_free); sem_free = -1; }
 	if (sem_full >= 0) { sceKernelDeleteSema(sem_full); sem_full = -1; }
 	usbAsyncUnregister(TUN_WAKE_CHAN);
