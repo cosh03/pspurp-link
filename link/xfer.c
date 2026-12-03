@@ -637,6 +637,8 @@ static void session(void) {
 }
 
 static struct AsyncEndpoint wake_ep;
+unsigned usb_conn_gen(void);
+static unsigned tun_host_gen = 0xFFFFFFFF;
 static int xfer_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	crc_init();
@@ -645,7 +647,11 @@ static int xfer_thread(SceSize args, void *argp) {
 		unsigned char c[64];
 		int w = usbAsyncReadWithTimeout(TUN_WAKE_CHAN, c, sizeof c, 5000000);
 		if (link_quiet() || !usb_connected()) continue;
-		if (w <= 0) {   /* no wake (missed while USB was down?): is a client waiting? one tiny exchange per 5 s */
+		/* TUN_* go only to a host that sent a wake in THIS connection: a stock usbhostfs_pc never answers
+		 * them, and the unanswered exchange would hold the USB lock forever (host0: + shell wedged) */
+		if (w > 0) tun_host_gen = usb_conn_gen();
+		if (tun_host_gen != usb_conn_gen()) continue;
+		if (w <= 0) {   /* no wake (missed?): is a client waiting? one tiny exchange per 5 s */
 			unsigned gen;
 			if (tun_recv(scratch, 0, 0, &gen) != 0) continue;
 		}

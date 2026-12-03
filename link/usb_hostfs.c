@@ -60,6 +60,8 @@ static struct UsbdDeviceReq g_bulkout_req;
 static struct UsbdDeviceReq g_async_req;
 /* Indicates we have a connection to the PC */
 static int g_connected = 0;
+static unsigned g_conn_gen = 0;   /* +1 per PC connection (hello) */
+unsigned usb_conn_gen(void) { return g_conn_gen; }
 /* Buffers for async data */
 static struct AsyncEndpoint *g_async_chan[MAX_ASYNC_CHANNELS];
 
@@ -1126,6 +1128,7 @@ int usb_thread(SceSize size, void *argp)
 						if(set_ayncreq(async_data, sizeof(async_data)) >= 0)
 						{
 							g_connected = 1;
+							g_conn_gen++;
 							sceKernelSetEventFlag(g_mainevent, USB_EVENT_CONNECT);
 						}
 					}

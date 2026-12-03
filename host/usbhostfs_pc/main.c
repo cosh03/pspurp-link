@@ -2074,6 +2074,14 @@ void *tun_thread(void *arg)
 	return NULL;
 }
 
+static void *tun_announce(void *arg)
+{
+	(void) arg;
+	usleep(300000);   /* the PSP queues its async receive right after the hello */
+	tun_wake();
+	return NULL;
+}
+
 /* the PSP went away (unplug, sleep, reboot): the client's session is over */
 static void tun_device_gone(void)
 {
@@ -2267,6 +2275,12 @@ void do_hostfs(struct HostFsCmd *cmd, int readlen)
 		case HOSTFS_CMD_HELLO: if(handle_hello(usbhdr) < 0)
 							   {
 								   fprintf(stderr, "Error sending hello response\n");
+							   }
+							   else
+							   {
+								   /* announce the tunnel: the PSP only sends TUN_* to a host that woke it in this connection */
+								   pthread_t th;
+								   if(pthread_create(&th, NULL, tun_announce, NULL) == 0) pthread_detach(th);
 							   }
 							   break;
 		case HOSTFS_CMD_OPEN:  if(handle_open(usbhdr, (struct HostFsOpenCmd *) cmd, readlen) < 0)
