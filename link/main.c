@@ -312,6 +312,7 @@ static int loadexec_thread(SceSize a, void *p) {
 	(void)a; (void)p;
 	sceKernelDelayThread(300000);   /* pspsh gets its answer first */
 	char b[160] = "usb off";
+	if (g_xfer) xfer_stop();                     /* no xfer thread may outlive the USB stop */
 	if (g_cfg.usb) link_usb_down(b, sizeof b);   /* [USB] a clean stop before the kernel reboots */
 	logf_("loadexec %s (%d arg bytes): %s", le.eboot, le.n, b);
 	log_flush();
@@ -419,6 +420,7 @@ int module_start(SceSize args, void *argp) {
 
 int module_stop(SceSize args, void *argp) {
 	(void)args; (void)argp;
+	if (g_xfer) xfer_stop();
 	if (pw_slot >= 0) scePowerUnregisterCallback(pw_slot);   /* [POWER] */
 	if (g_cfg.usb) { link_usb_down(0, 0); link_usb_unregister(); }   /* [USB] */
 	if (g_cfg.crash) exc_release();   /* [EXC] */

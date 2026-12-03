@@ -171,6 +171,7 @@ static unsigned char *bufs[8];
 static int nbufs, chunk;
 static SceUID mem_blocks[2] = { -1, -1 };
 static SceUID sem_free = -1, sem_full = -1;
+static SceUID xfer_th, writer_th;
 static int q_idx[8], q_len[8], q_head, q_tail;     /* full queue (receiver -> writer) */
 static int f_idx[8], f_head, f_tail;               /* free queue (writer -> receiver) */
 static volatile int g_stop;
@@ -595,6 +596,7 @@ static void session(void) {
 	q_head = q_tail = f_head = f_tail = 0;
 	for (int i = 0; i < nbufs; i++) { f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8; }
 	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, 0x18, 0x8000, 0, NULL);
+	writer_th = wt;
 	sceKernelStartThread(wt, 0, NULL);
 	int end = 0;
 	unsigned last_data = now_ms();
@@ -627,7 +629,9 @@ static void session(void) {
 	sceKernelSignalSema(sem_full, 1);
 	sceKernelWaitThreadEnd(wt, NULL);
 	sceKernelDeleteThread(wt);
+	writer_th = -1;
 	sceKernelDeleteSema(sem_free); sceKernelDeleteSema(sem_full);
+	sem_free = sem_full = -1;
 	free_bufs();
 	st.ms = now_ms() - t0; st.sessions = st_last.sessions + 1;
 	st_last = st;
@@ -637,19 +641,26 @@ static void session(void) {
 }
 
 static struct AsyncEndpoint wake_ep;
+static volatile int g_quit;
+int usbAsyncUnregister(unsigned int chan);
 unsigned usb_conn_gen(void);
 static unsigned tun_host_gen = 0xFFFFFFFF;
 static int xfer_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	crc_init();
 	usbAsyncRegister(TUN_WAKE_CHAN, &wake_ep);
-	for (;;) {
+	while (!g_quit) {
 		unsigned char c[64];
+		/* USB down (sleep, LoadExec, unplug): the event flags are gone and the read fails AT ONCE. Never spin
+		 * here: a busy loop at this priority starved the kernel and froze every LoadExec and suspend. */
+		if (link_quiet() || !usb_connected()) { sceKernelDelayThread(250000); continue; }
 		int w = usbAsyncReadWithTimeout(TUN_WAKE_CHAN, c, sizeof c, 5000000);
-		if (link_quiet() || !usb_connected()) continue;
+		if (g_quit) break;
+		if (link_quiet() || !usb_connected()) { sceKernelDelayThread(250000); continue; }
 		/* TUN_* go only to a host that sent a wake in THIS connection: a stock usbhostfs_pc never answers
 		 * them, and the unanswered exchange would hold the USB lock forever (host0: + shell wedged) */
 		if (w > 0) tun_host_gen = usb_conn_gen();
+		if (w < 0) sceKernelDelayThread(100000);   /* a failed wait that did not time out: never spin */
 		if (tun_host_gen != usb_conn_gen()) continue;
 		if (w <= 0) {   /* no wake (missed?): is a client waiting? one tiny exchange per 5 s */
 			unsigned gen;
@@ -659,9 +670,22 @@ static int xfer_thread(SceSize args, void *argp) {
 	}
 	return 0;
 }
+static SceUID xfer_th = -1, writer_th = -1;
 void xfer_start(void) {
-	SceUID th = sceKernelCreateThread("PURPXfer", xfer_thread, 0x12, 0x2000, 0, NULL);
-	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+	g_quit = 0;
+	xfer_th = sceKernelCreateThread("PURPXfer", xfer_thread, 0x12, 0x2000, 0, NULL);
+	if (xfer_th >= 0) sceKernelStartThread(xfer_th, 0, NULL);
+}
+/* before LoadExec / module stop: no xfer thread may survive (blocked in a USB wait or looping) */
+void xfer_stop(void) {
+	g_quit = 1; g_stop = 1;
+	if (writer_th >= 0) { sceKernelTerminateDeleteThread(writer_th); writer_th = -1; }
+	if (xfer_th >= 0) { sceKernelTerminateDeleteThread(xfer_th); xfer_th = -1; }
+	if (put.active && put.fd >= 0) { sceIoClose(put.fd); put.fd = -1; put.active = 0; }   /* .part kept */
+	if (sem_free >= 0) { sceKernelDeleteSema(sem_free); sem_free = -1; }
+	if (sem_full >= 0) { sceKernelDeleteSema(sem_full); sem_full = -1; }
+	usbAsyncUnregister(TUN_WAKE_CHAN);
+	free_bufs();
 }
 void xfer_status(void (*out)(const char *line)) {
 	char b[300];
