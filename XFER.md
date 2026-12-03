@@ -62,4 +62,5 @@ caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync af
 - mtime: unix seconds written as the FAT time fields as if they were UTC, read back the same way: round trip
   is exact to FAT's 2 s; files written by other tools (USB storage) differ by the time zone (the library then
   falls back to CRC compare).
-- Session end: client EOF, a new client, USB down, suspend (`link_quiet`), or 30 s without data.
+- Session end: client EOF, a new client, BYE, USB down or suspend (`link_quiet`). An idle client is polled at ~5 Hz
+  after 2 s without data (else every 20 ms). Without a wake the PSP probes for a waiting client every 5 s.

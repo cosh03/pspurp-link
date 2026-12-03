@@ -1333,9 +1333,7 @@ static int read_direct(void *data, int size)
 		ret = sceKernelWaitEventFlag(g_transevent, USB_TRANSEVENT_BULKOUT_DONE, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &result, NULL);
 		if(ret != 0 || g_bulkout_req.retcode != 0 || g_bulkout_req.recvsize <= 0 || g_bulkout_req.recvsize > n) return -1;
 		got += g_bulkout_req.recvsize;
-		if(g_bulkout_req.recvsize < n && got < size) { /* short packet before the end: keep alignment by bouncing */
-			return -1;
-		}
+		if(got < size && (got & 63)) return -1;   /* a short packet mid-way: the stream would lose alignment */
 	}
 	return got;
 }

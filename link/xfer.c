@@ -188,7 +188,7 @@ static int alloc_bufs(void) {
 	if (want_chunk < 32 * 1024) want_chunk = 32 * 1024;
 	if (want_chunk > TUN_MAX_RECV) want_chunk = TUN_MAX_RECV;
 	if (want_n < 2) want_n = 2;
-	if (want_n > 8) want_n = 8;
+	if (want_n > 6) want_n = 6;   /* queue rings hold 8: all buffers + the end marker */
 	int launcher = in_launcher();
 	/* in the launcher: user memory first; in a game: kernel memory first, smaller */
 	int parts[2] = { launcher ? 2 : 1, launcher ? 1 : 2 };
@@ -594,9 +594,10 @@ static void session(void) {
 	sem_full = sceKernelCreateSema("PURPXferFull", 0, 0, 8, NULL);
 	q_head = q_tail = f_head = f_tail = 0;
 	for (int i = 0; i < nbufs; i++) { f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8; }
-	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, 0x12, 0x8000, 0, NULL);
+	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, 0x18, 0x8000, 0, NULL);
 	sceKernelStartThread(wt, 0, NULL);
-	int end = 0, idle = 0;
+	int end = 0;
+	unsigned last_data = now_ms();
 	g_gen = 0;
 	while (!end) {
 		unsigned t = now_ms();
@@ -604,11 +605,11 @@ static void session(void) {
 		st.t_wait_usb += now_ms() - t;
 		int i = f_idx[f_head]; f_head = (f_head + 1) % 8;
 		unsigned gen = 0;
-		int r = g_stop ? TUN_EOF : link_quiet() ? -3 : tun_recv(bufs[i], chunk, 50, &gen);
+		int r = g_stop ? TUN_EOF : link_quiet() ? -3 : tun_recv(bufs[i], chunk, 20, &gen);
 		if (r > 0 && g_gen && gen != g_gen) r = TUN_EOF;   /* another client: this session is over */
 		if (r > 0) {
 			if (!g_gen) g_gen = gen;
-			st.recvs++; idle = 0;
+			st.recvs++; last_data = now_ms();
 			q_idx[q_tail] = i; q_len[q_tail] = r; q_tail = (q_tail + 1) % 8;
 			sceKernelSignalSema(sem_full, 1);
 			continue;
@@ -617,7 +618,7 @@ static void session(void) {
 		sceKernelSignalSema(sem_free, 1);
 		if (r == 0) {
 			if (!g_gen) g_gen = gen;
-			if (++idle > 600) end = 1;   /* 30+ s of silence: the PC tool is gone */
+			if (now_ms() - last_data > 2000) sceKernelDelayThread(180000);   /* idle client: poll at ~5 Hz */
 			continue;
 		}
 		end = 1;   /* EOF, no client, USB gone, suspend */
@@ -642,10 +643,13 @@ static int xfer_thread(SceSize args, void *argp) {
 	usbAsyncRegister(TUN_WAKE_CHAN, &wake_ep);
 	for (;;) {
 		unsigned char c[64];
-		if (usbAsyncReadWithTimeout(TUN_WAKE_CHAN, c, sizeof c, 5000000) <= 0) continue;
+		int w = usbAsyncReadWithTimeout(TUN_WAKE_CHAN, c, sizeof c, 5000000);
 		if (link_quiet() || !usb_connected()) continue;
-		session();
-		usbAsyncFlush(TUN_WAKE_CHAN);   /* wakes during the session are stale; a new client sends a new one */
+		if (w <= 0) {   /* no wake (missed while USB was down?): is a client waiting? one tiny exchange per 5 s */
+			unsigned gen;
+			if (tun_recv(scratch, 0, 0, &gen) != 0) continue;
+		}
+		session();   /* a stale wake just finds no client (TUN_NOCLIENT) and ends at once */
 	}
 	return 0;
 }
