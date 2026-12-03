@@ -261,7 +261,54 @@ static int c_exec(int argc, char **argv) {
 	link_loadexec(p, n, av);
 	return OK;
 }
+/* scrshot path [pri]: the current frame buffer -> 24-bit BMP (shot.sh). Reads VRAM uncached a few rows at a
+ * time: no big allocation, no Media Engine / volatile memory (PSPLink's 512 KB partition-4 buffer hung the ME
+ * during movies). Refused while sceMpeg is loaded unless the last argument is "force". */
+int sceDisplay_driver_5B5AEFAD(int pri, void **topaddr, int *bufferwidth, int *pixelformat, int *sync);
+static unsigned char shotrows[8 * 480 * 3];
+static int c_scrshot(int argc, char **argv) {
+	int force = !strcmp(argv[argc - 1], "force");
+	int pri = (argc > 2 && !force) ? (int)num(argv[2]) : 2;
+	if (!force && (sceKernelFindModuleByName("sceMpeg_library") || sceKernelFindModuleByName("sceMpegbase_Driver"))) {
+		sh("scrshot: a movie decoder (sceMpeg) is loaded: refusing (add 'force' to take it anyway)\n"); return ERR;
+	}
+	void *top = NULL; int bw = 0, pf = 0, sy = 0;
+	if (sceDisplay_driver_5B5AEFAD(pri, &top, &bw, &pf, &sy) < 0 || !top || bw <= 0 || bw > 1024) { sh("scrshot: no frame buffer\n"); return ERR; }
+	unsigned a = (unsigned)top;
+	a = (a & 0x80000000) ? (a | 0xA0000000) : (a | 0x40000000);   /* uncached */
+	char path[200]; resolve(argv[1], path, sizeof path);
+	SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (fd < 0) { sh("scrshot: open %s %08X\n", path, fd); return ERR; }
+	unsigned char h[54]; memset(h, 0, sizeof h);
+	unsigned img = 480 * 272 * 3, fsz = img + 54;
+	h[0] = 'B'; h[1] = 'M';
+	memcpy(h + 2, &fsz, 4); h[10] = 54; h[14] = 40;
+	unsigned w = 480, ht = 272; memcpy(h + 18, &w, 4); memcpy(h + 22, &ht, 4);
+	h[26] = 1; h[28] = 24; memcpy(h + 34, &img, 4);
+	sceIoWrite(fd, h, sizeof h);
+	int bpp = pf == 3 ? 4 : 2, rows = 0;
+	for (int y = 271; y >= 0; y--) {   /* BMP: bottom row first */
+		unsigned char *o = shotrows + rows * 480 * 3;
+		const unsigned char *row = (const unsigned char *)(a + (unsigned)y * bw * bpp);
+		for (int x = 0; x < 480; x++, o += 3) {
+			unsigned r, g, b;
+			if (pf == 3) { const unsigned char *p = row + x * 4; r = p[0]; g = p[1]; b = p[2]; }
+			else {
+				unsigned v = ((const unsigned short *)row)[x];
+				if (pf == 0) { r = (v & 0x1F) << 3; g = ((v >> 5) & 0x3F) << 2; b = ((v >> 11) & 0x1F) << 3; }
+				else if (pf == 1) { r = (v & 0x1F) << 3; g = ((v >> 5) & 0x1F) << 3; b = ((v >> 10) & 0x1F) << 3; }
+				else { r = (v & 0xF) << 4; g = ((v >> 4) & 0xF) << 4; b = ((v >> 8) & 0xF) << 4; }
+			}
+			o[0] = b; o[1] = g; o[2] = r;
+		}
+		if (++rows == 8 || y == 0) { sceIoWrite(fd, shotrows, rows * 480 * 3); rows = 0; }
+	}
+	sceIoClose(fd);
+	sh("scrshot: %s (format %d, width %d)\n", path, pf, bw);
+	return OK;
+}
 static int c_link(int argc, char **argv) { (void)argc; (void)argv; link_status(out_line); return OK; }
+static int c_xfer(int argc, char **argv) { (void)argc; (void)argv; xfer_status(out_line); return OK; }
 static int c_help(int argc, char **argv);
 
 static const struct { const char *name, *syn; int min; int (*f)(int, char **); const char *help; } cmds[] = {
@@ -282,6 +329,8 @@ static const struct { const char *name, *syn; int min; int (*f)(int, char **); c
 	{"reset", "r", 0, c_reset, "restart the plain link (bootstrap EBOOT): clean user memory"},
 	{"exit", "launcher", 0, c_exit, "LoadExec the PSPURP launcher"},
 	{"link", "version", 0, c_link, "pspurp-link flags + state"},
+	{"scrshot", "ss", 1, c_scrshot, "host0:/x.bmp [pri] [force]  screenshot (BMP; refused during movies unless force)"},
+	{"xfer", NULL, 0, c_xfer, "batch transfer engine: last session stats"},
 	{"help", "?", 0, c_help, ""},
 };
 #define NCMD (int)(sizeof cmds / sizeof cmds[0])
