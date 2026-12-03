@@ -1324,19 +1324,26 @@ int link_usb_unregister(void)
 }
 
 /* ---- pspurp-link tunnel (xfer.c): big direct receives into 64-byte aligned buffers, no bounce copy ---- */
-#define TUN_REQ_MAX (256*1024)   /* one USB receive request at most (multiple of 512) */
+int g_tun_req_kb = 64;          /* one USB receive request at most (link.ini xfer_req, KB) */
+int g_tun_err, g_tun_err_a, g_tun_err_b;   /* last failure: where, retcode, recvsize */
+unsigned g_tun_us_cmd, g_tun_us_data;     /* time in the command/response part and in the data part */
 static int read_direct(void *data, int size)
 {
-	int got = 0, ret;
+	int got = 0, ret, req = g_tun_req_kb * 1024;
 	u32 result;
+	if(req < 4096) req = 4096;
 	while(got < size)
 	{
-		int n = size - got > TUN_REQ_MAX ? TUN_REQ_MAX : size - got;
-		if(set_bulkout_req((char *) data + got, n) < 0) return -1;
+		int n = size - got > req ? req : size - got;
+		if(set_bulkout_req((char *) data + got, n) < 0) { g_tun_err = 10; return -1; }
 		ret = sceKernelWaitEventFlag(g_transevent, USB_TRANSEVENT_BULKOUT_DONE, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &result, NULL);
-		if(ret != 0 || g_bulkout_req.retcode != 0 || g_bulkout_req.recvsize <= 0 || g_bulkout_req.recvsize > n) return -1;
+		if(ret != 0 || g_bulkout_req.retcode != 0 || g_bulkout_req.recvsize <= 0 || g_bulkout_req.recvsize > n)
+		{
+			g_tun_err = 11; g_tun_err_a = ret ? ret : g_bulkout_req.retcode; g_tun_err_b = g_bulkout_req.recvsize;
+			return -1;
+		}
 		got += g_bulkout_req.recvsize;
-		if(got < size && (got & 63)) return -1;   /* a short packet mid-way: the stream would lose alignment */
+		if(got < size && (got & 63)) { g_tun_err = 12; g_tun_err_b = got; return -1; }   /* a short packet mid-way: the stream would lose alignment */
 	}
 	return got;
 }
@@ -1357,14 +1364,18 @@ int tun_recv(void *buf, int maxlen, int timeout_ms, unsigned *gen)
 		cmd.cmd.command = HOSTFS_CMD_TUN_RECV;
 		cmd.maxlen = maxlen;
 		cmd.timeout_ms = timeout_ms;
-		if(write_data(&cmd, sizeof(cmd)) != sizeof(cmd)) break;
-		if(read_data(&resp, sizeof(resp)) != sizeof(resp)) break;
-		if(resp.cmd.magic != HOSTFS_MAGIC || resp.cmd.command != HOSTFS_CMD_TUN_RECV) break;
+		unsigned t0 = sceKernelGetSystemTimeLow();
+		if(write_data(&cmd, sizeof(cmd)) != sizeof(cmd)) { g_tun_err = 1; break; }
+		if(read_data(&resp, sizeof(resp)) != sizeof(resp)) { g_tun_err = 2; break; }
+		if(resp.cmd.magic != HOSTFS_MAGIC || resp.cmd.command != HOSTFS_CMD_TUN_RECV) { g_tun_err = 3; break; }
 		if(gen) *gen = resp.gen;
+		unsigned t1 = sceKernelGetSystemTimeLow();
+		g_tun_us_cmd += t1 - t0;
 		if(resp.res > 0)
 		{
-			if(resp.res > maxlen || (int) resp.cmd.extralen != resp.res) break;
+			if(resp.res > maxlen || (int) resp.cmd.extralen != resp.res) { g_tun_err = 4; g_tun_err_b = resp.res; break; }
 			if(read_direct(buf, resp.res) != resp.res) break;
+			g_tun_us_data += sceKernelGetSystemTimeLow() - t1;
 		}
 		ret = resp.res;
 	}

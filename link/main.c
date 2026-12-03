@@ -78,7 +78,8 @@ static int loglen;
 static SceUID logsema = -1;
 static volatile int pw_quiet;     /* [POWER] between suspend and 1.2 s after resume: no file / USB writes */
 int link_quiet(void) { return pw_quiet; }
-int g_xfer = 1;                   /* xfer engine (link.ini xfer=0 turns it off) */
+int g_xfer = 1;
+extern int g_tun_req_kb;                   /* xfer engine (link.ini xfer=0 turns it off) */
 static void log_path(char *p, int n, const char *name) { fmt(p, n, "%s%s", g_bootdir, name); }
 void log_flush(void) {
 	if (pw_quiet || !loglen) return;
@@ -130,7 +131,7 @@ static void cfg_load(void) {
 				if (!strncmp(l, keys[i].k, kl) && l[kl] == '=') *keys[i].v = (l[kl + 1] == '1');
 			}
 		if (*l != '#') {   /* numbers: xfer engine */
-			static const struct { const char *k; int *v; } nkeys[] = { {"xfer_chunk", &g_xfer_chunk_kb}, {"xfer_bufs", &g_xfer_bufs} };
+			static const struct { const char *k; int *v; } nkeys[] = { {"xfer_chunk", &g_xfer_chunk_kb}, {"xfer_bufs", &g_xfer_bufs}, {"xfer_req", &g_tun_req_kb} };
 			for (unsigned i = 0; i < sizeof nkeys / sizeof nkeys[0]; i++) {
 				int kl = strlen(nkeys[i].k);
 				if (!strncmp(l, nkeys[i].k, kl) && l[kl] == '=') *nkeys[i].v = strtoul(l + kl + 1, NULL, 10);

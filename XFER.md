@@ -47,7 +47,8 @@ errno: 02 not found, 1C card full, ...) or 0x8F58000n: 1 bad path, 2 busy (runni
 mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root.
 
 PUT flags: 1 verify CRC32 (zlib), 2 set mtime, 4 no `.part` (write the final name; for a staging folder the
-caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file.
+caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file, 32 `<path>` is known not to exist
+(skip removing it before the rename).
 
 ## Safety rules (PSP side)
 

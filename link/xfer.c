@@ -31,6 +31,7 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA };
 #define PF_NOPART   0x04   /* write straight to path (caller stages the whole folder itself) */
 #define PF_READBACK 0x08   /* re-read the file from the card and check the CRC again */
 #define PF_SYNC     0x10   /* sceIoSync after this file */
+#define PF_NEW      0x20   /* the PC knows <path> does not exist: skip removing it before the rename */
 /* DELETE / MANIFEST flags */
 #define DF_RECURSIVE 0x01
 #define MF_RECURSIVE 0x01
@@ -163,11 +164,17 @@ static void mkdirs(const char *path, int include_last) {
 }
 
 /* ---- statistics (shell `xfer`) ---- */
-struct xstat { unsigned sessions, files, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96]; };
+struct xstat { int last_recv; unsigned sessions, files, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96]; };
 static struct xstat st_last, st;
 
 /* ---- session ---- */
 static unsigned char *bufs[8];
+/* file data is gathered into one aligned buffer and written in WBUF pieces: the memory stick driver is ~3x
+ * slower on unaligned / split writes (40 KB files: 200 ms vs 70 ms per file, HW 2026-12-03) */
+#define WBUF (128 * 1024)
+static unsigned char *wbuf;
+static int wfill;
+static void wflush(void);
 static int nbufs, chunk;
 static SceUID mem_blocks[2] = { -1, -1 };
 static SceUID sem_free = -1, sem_full = -1;
@@ -178,6 +185,7 @@ static volatile int g_stop;
 static unsigned g_gen;
 static unsigned char scratch[32 * 1024] __attribute__((aligned(64)));   /* hashing, readback, GET */
 
+static void free_bufs(void);
 static void *alloc_aligned(int part, int size, int slot) {
 	SceUID id = sceKernelAllocPartitionMemory(part, "PURPXfer", PSP_SMEM_High, size + 64, NULL);
 	if (id < 0) return NULL;
@@ -195,10 +203,14 @@ static int alloc_bufs(void) {
 	int parts[2] = { launcher ? 2 : 1, launcher ? 1 : 2 };
 	for (int c = want_chunk; c >= 32 * 1024; c /= 2) {
 		for (int pi = 0; pi < 2; pi++) {
-			unsigned char *m = alloc_aligned(parts[pi], c * want_n + 64 * want_n, 0);
+			unsigned char *m = alloc_aligned(parts[pi], (c + 64) * want_n, 0);
 			if (!m) continue;
 			chunk = c; nbufs = want_n;
 			for (int i = 0; i < nbufs; i++) bufs[i] = m + i * (c + 64);   /* +64: cache-line slack */
+			/* the write gather buffer: its own block, so it does not shrink the receive buffers */
+			wbuf = alloc_aligned(parts[pi], WBUF, 1);
+			if (!wbuf) wbuf = alloc_aligned(parts[1 - pi], WBUF, 1);
+			if (!wbuf) { free_bufs(); continue; }
 			return 0;
 		}
 		if (!launcher && c <= 128 * 1024 && want_n > 2) want_n = 2;
@@ -275,11 +287,12 @@ static struct {
 } put;
 
 static void put_abort(void) {   /* session ended mid-file: keep the .part (resume by offset) */
-	if (put.active && put.fd >= 0) sceIoClose(put.fd);
+	if (put.active && put.fd >= 0) { wflush(); sceIoClose(put.fd); }
 	put.active = 0; put.fd = -1;
 }
 static void put_finish(void) {
 	unsigned t;
+	wflush();
 	int status = put.err;
 	if (put.fd >= 0) { t = now_ms(); int r = sceIoClose(put.fd); st.t_close += now_ms() - t; put.fd = -1; if (r < 0 && !status) status = r; }
 	const char *tmp = (put.flags & PF_NOPART) ? put.path : put.part;
@@ -293,7 +306,7 @@ static void put_finish(void) {
 	if (status == XE_CRC || status == XE_SIZE) sceIoRemove(tmp);   /* bad data: never keep it */
 	if (!status && !(put.flags & PF_NOPART)) {
 		t = now_ms();
-		sceIoRemove(put.path);   /* FAT rename does not replace */
+		if (!(put.flags & PF_NEW)) sceIoRemove(put.path);   /* FAT rename does not replace */
 		int r = sceIoRename(put.part, put.path);
 		st.t_rename += now_ms() - t;
 		if (r < 0) status = r;
@@ -313,6 +326,7 @@ static void put_finish(void) {
 /* payload: u64 size, u64 offset, u32 crc, u32 mtime, path */
 static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int n) {
 	memset(&put, 0, sizeof put);
+	wfill = 0;
 	put.fd = -1; put.seq = seq; put.flags = flags; put.t0 = now_ms();
 	if (n < 25) { put.err = XE_PROTO; put.active = 1; put_finish(); g_stop = 1; return; }
 	unsigned long long size, off;
@@ -338,8 +352,9 @@ static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int
 		sceIoLseek(put.fd, 0, PSP_SEEK_END);
 		put.done = off;
 	} else {
-		put.fd = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-		if (put.fd < 0) { mkdirs(put.path, 0); put.fd = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777); }
+		int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC;
+		put.fd = sceIoOpen(tmp, om, 0777);
+		if (put.fd < 0) { mkdirs(put.path, 0); put.fd = sceIoOpen(tmp, om, 0777); }
 		if (put.fd < 0) put.err = put.fd;
 	}
 	st.t_open += now_ms() - t;
@@ -347,15 +362,25 @@ check_end:
 	if (put.err && put.fd >= 0) { sceIoClose(put.fd); put.fd = -1; }
 	if (!put.left) put_finish();
 }
+static void wflush(void) {
+	if (wfill && !put.err && put.fd >= 0) {
+		unsigned t = now_ms();
+		int w = sceIoWrite(put.fd, wbuf, wfill);
+		st.t_write += now_ms() - t;
+		if (w != wfill) put.err = w < 0 ? w : (int)XE_SIZE;
+		else { put.done += wfill; st.bytes += wfill; }
+	}
+	wfill = 0;
+}
 static void put_data(const unsigned char *p, int n) {
 	put.left -= n;
 	if (!put.err) {
 		put.crc = crc_upd(put.crc, p, n);
-		unsigned t = now_ms();
-		int w = sceIoWrite(put.fd, p, n);
-		st.t_write += now_ms() - t;
-		if (w != n) put.err = w < 0 ? w : (int)XE_SIZE;
-		else { put.done += n; st.bytes += n; }
+		while (n > 0) {
+			int k = WBUF - wfill; if (k > n) k = n;
+			memcpy(wbuf + wfill, p, k); wfill += k; p += k; n -= k;
+			if (wfill == WBUF) wflush();
+		}
 	}
 	if (!put.left) put_finish();
 }
@@ -623,6 +648,7 @@ static void session(void) {
 			if (now_ms() - last_data > 2000) sceKernelDelayThread(180000);   /* idle client: poll at ~5 Hz */
 			continue;
 		}
+		st.last_recv = r;
 		end = 1;   /* EOF, no client, USB gone, suspend */
 	}
 	q_idx[q_tail] = -1; q_len[q_tail] = 0; q_tail = (q_tail + 1) % 8;
@@ -635,6 +661,12 @@ static void session(void) {
 	free_bufs();
 	st.ms = now_ms() - t0; st.sessions = st_last.sessions + 1;
 	st_last = st;
+	{
+		extern int g_tun_err, g_tun_err_a, g_tun_err_b; extern unsigned g_tun_us_cmd, g_tun_us_data;
+		logf_("xfer: session end: last recv %d, tun err %d (%08X, %d); usb cmd %u ms, data %u ms",
+		      st.last_recv, g_tun_err, g_tun_err_a, g_tun_err_b, g_tun_us_cmd / 1000, g_tun_us_data / 1000);
+		g_tun_err = 0; g_tun_us_cmd = g_tun_us_data = 0;
+	}
 	logf_("xfer: session %u: %u files, %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d",
 	      st.sessions, st.files, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs);
 	log_flush();

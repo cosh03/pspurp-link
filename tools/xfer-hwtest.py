@@ -81,6 +81,13 @@ def main() -> int:
             fails += not r.ok
             print(f"  {len(r.errors)} errors {r.errors[:3]}")
             report("small 500 files", n, r.seconds + ts, "353 KB/s link cpr, 241 KB/s USB storage")
+            # staging-folder style (what a game install should do): no .part, no mtime, one folder rename
+            st_items = [pt.PushItem(f, f"{D}/stage/{f.relative_to(WORK / 'small').as_posix()}") for f in files]
+            r3 = t.push_batch(st_items, compare="none", direct=True, set_mtime=False)
+            t.rename_batch([(f"{D}/stage", f"{D}/staged")])
+            t0 = time.monotonic(); t.sync(); ts = time.monotonic() - t0
+            fails += not r3.ok
+            report("small 500 files, staging folder (direct, no mtime)", n, r3.seconds + ts, "353 KB/s link cpr, 241 KB/s USB storage")
             r2 = t.push_batch(items)
             print(f"  re-push unchanged: {sum(f.status == 'skipped' for f in r2.files)}/500 skipped in {r2.seconds:.2f} s")
             fails += sum(f.status != "skipped" for f in r2.files) > 0
