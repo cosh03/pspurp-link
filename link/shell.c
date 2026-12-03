@@ -16,7 +16,9 @@ void sh(const char *f, ...) {
 	char a[1024], b[1100];
 	va_list ap; va_start(ap, f); int n = vfmt(a, sizeof a, f, ap); va_end(ap);
 	int m = 0;
-	for (int i = 0; i < n && m < (int)sizeof b - 2; i++) { if (a[i] == '\n') b[m++] = '\r'; b[m++] = a[i]; }
+	b[m++] = (char)0xFF;   /* pspsh shows only framed text: 0xFF <text> 0xFE (PSPLink SHELL_PRINT) */
+	for (int i = 0; i < n && m < (int)sizeof b - 3; i++) { if (a[i] == '\n') b[m++] = '\r'; b[m++] = a[i]; }
+	b[m++] = (char)0xFE;
 	sh_raw(b, m);
 }
 static void frame(int code, const char *f, unsigned v) {
@@ -178,6 +180,62 @@ static int c_rename(int argc, char **argv) {
 	if (r < 0) sh("rename: %s -> %s: %08X\n", a, b, r);
 	return r < 0 ? ERR : OK;
 }
+
+/* cpr / rmr: whole trees on the PSP side (sync-over-the-link measurements; one pspsh round trip) */
+static int copy_file(const char *s, const char *d, int *bytes) {
+	SceUID in = sceIoOpen(s, PSP_O_RDONLY, 0);
+	if (in < 0) return in;
+	SceUID out = sceIoOpen(d, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (out < 0) { sceIoClose(in); return out; }
+	int r, w = 0;
+	while ((r = sceIoRead(in, cpbuf, sizeof cpbuf)) > 0) { w = sceIoWrite(out, cpbuf, r); if (w != r) break; *bytes += r; }
+	sceIoClose(in); sceIoClose(out);
+	return (r < 0) ? r : (w < 0 ? w : 0);
+}
+static int tree(const char *s, const char *d, int del, int *files, int *bytes) {
+	SceUID dd = sceIoDopen(s);
+	if (dd < 0) return dd;
+	if (!del) sceIoMkdir(d, 0777);
+	static SceIoDirent e;
+	int err = 0;
+	for (;;) {
+		memset(&e, 0, sizeof e);
+		if (sceIoDread(dd, &e) <= 0) break;
+		if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
+		char a[256], b[256];
+		fmt(a, sizeof a, "%s/%s", s, e.d_name);
+		fmt(b, sizeof b, "%s/%s", d, e.d_name);
+		int r;
+		if (FIO_S_ISDIR(e.d_stat.st_mode)) r = tree(a, b, del, files, bytes);
+		else { r = del ? sceIoRemove(a) : copy_file(a, b, bytes); (*files)++; }
+		if (r < 0 && !err) { err = r; sh("%s %s: %08X\n", del ? "rm" : "cp", a, r); }
+	}
+	sceIoDclose(dd);
+	if (del) { int r = sceIoRmdir(s); if (r < 0 && !err) err = r; }
+	return err;
+}
+static int c_cpr(int argc, char **argv) {
+	(void)argc;
+	char s[200], d[200]; int files = 0, bytes = 0;
+	resolve(argv[1], s, sizeof s); resolve(argv[2], d, sizeof d);
+	unsigned t0 = now_ms();
+	int r = tree(s, d, 0, &files, &bytes);
+	unsigned t1 = now_ms();
+	int sy = sceIoSync("ms0:", 0);
+	unsigned t2 = now_ms();
+	sh("cpr %s -> %s: %d files, %d bytes, copy %u ms + sync %u ms (%08X), %d KB/s\n", s, d, files, bytes, t1 - t0, t2 - t1, sy,
+	   (t2 - t0) ? (int)((unsigned)bytes / (t2 - t0) * 1000 / 1024) : 0);
+	return r < 0 ? ERR : OK;
+}
+static int c_rmr(int argc, char **argv) {
+	(void)argc;
+	char s[200]; int files = 0, bytes = 0;
+	resolve(argv[1], s, sizeof s);
+	if (!strncmp(s, "ms0:/PSP/", 9) || !strcmp(s, "ms0:/PSP") || !strcmp(s, "ms0:/") || !strcmp(s, "ms0:")) { sh("rmr: refusing %s\n", s); return ERR; }
+	int r = tree(s, s, 1, &files, &bytes);
+	sh("rmr %s: %d files removed (%08X)\n", s, files, r);
+	return r < 0 ? ERR : OK;
+}
 #define LAUNCHER "ms0:/PSP/GAME/PSPURP/EBOOT.PBP"
 static int c_reset(int argc, char **argv) {
 	(void)argc; (void)argv;
@@ -218,7 +276,8 @@ static const struct { const char *name, *syn; int min; int (*f)(int, char **); c
 	{"savemem", "sm", 3, c_savemem, "addr size path  save RAM to a file"},
 	{"memprot", NULL, 1, c_memprot, "on|off (accepted, no effect)"},
 	{"cd", NULL, 0, c_cd, "dir"}, {"pwd", NULL, 0, c_pwd, ""}, {"ls", "dir", 0, c_ls, "[dir]"},
-	{"cp", NULL, 2, c_cp, "src dst"}, {"rm", "del", 1, c_rm, "file"}, {"rmdir", "rd", 1, c_rmdir, "dir"},
+	{"cp", NULL, 2, c_cp, "src dst"}, {"cpr", NULL, 2, c_cpr, "srcdir dstdir  copy a tree (+ sync, timing)"},
+	{"rmr", NULL, 1, c_rmr, "dir  delete a tree (not under ms0:/PSP)"}, {"rm", "del", 1, c_rm, "file"}, {"rmdir", "rd", 1, c_rmdir, "dir"},
 	{"mkdir", "md", 1, c_mkdir, "dir"}, {"rename", "mv", 2, c_rename, "old new"},
 	{"reset", "r", 0, c_reset, "restart the plain link (bootstrap EBOOT): clean user memory"},
 	{"exit", "launcher", 0, c_exit, "LoadExec the PSPURP launcher"},
