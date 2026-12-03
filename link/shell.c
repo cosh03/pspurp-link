@@ -1,0 +1,271 @@
+/* F2 shell: PSPLink's pspsh wire format on async channel 0 (argv NUL-separated, 0x01 ends a command; answers
+ * framed 0xFF <code> text 0xFE: 0xFD success, 0xFC error, 0xFB cwd). Only the commands PSPURP tooling uses. BSD. */
+#include <pspkernel.h>
+#include <pspsdk.h>
+#include <pspsysmem_kernel.h>
+#include <string.h>
+#include <stdlib.h>
+#include "link.h"
+#include "usbhostfs.h"
+#include "usbasync.h"
+
+static struct AsyncEndpoint g_endp;
+
+void sh_raw(const void *d, int n) { if (usb_connected()) usbAsyncWrite(ASYNC_SHELL, d, n); }
+void sh(const char *f, ...) {
+	char a[1024], b[1100];
+	va_list ap; va_start(ap, f); int n = vfmt(a, sizeof a, f, ap); va_end(ap);
+	int m = 0;
+	for (int i = 0; i < n && m < (int)sizeof b - 2; i++) { if (a[i] == '\n') b[m++] = '\r'; b[m++] = a[i]; }
+	sh_raw(b, m);
+}
+static void frame(int code, const char *f, unsigned v) {
+	char a[200]; int n = 0;
+	a[n++] = (char)0xFF; a[n++] = (char)code;
+	n += fmt(a + n, sizeof a - n - 1, f, v);
+	a[n++] = (char)0xFE;
+	sh_raw(a, n);
+}
+static void cwd_frame(void) {
+	char a[200]; int n = 0;
+	a[n++] = (char)0xFF; a[n++] = (char)0xFB;
+	n += fmt(a + n, sizeof a - n - 1, "%s", g_cwd);
+	a[n++] = (char)0xFE;
+	sh_raw(a, n);
+}
+static void out_line(const char *l) { sh("%s\n", l); }
+
+static void resolve(const char *in, char *out, int n) {
+	if (strchr(in, ':')) { strncpy(out, in, n - 1); out[n - 1] = 0; return; }
+	int l = strlen(g_cwd);
+	if (in[0] == '/') { const char *c = strchr(g_cwd, ':'); int d = c ? c - g_cwd + 1 : 0; fmt(out, n, "%.*s%s", d, g_cwd, in); return; }
+	fmt(out, n, "%s%s%s", g_cwd, (l && g_cwd[l - 1] == '/') ? "" : "/", in);
+}
+static unsigned num(const char *s) { return strtoul(s, NULL, 0); }
+
+#define OK 0
+#define ERR 1
+static int c_ld(int argc, char **argv) {
+	char path[200], args[600]; int n;
+	resolve(argv[1], path, sizeof path);
+	n = strlen(path) + 1; memcpy(args, path, n);
+	for (int i = 2; i < argc; i++) { int l = strlen(argv[i]) + 1; if (n + l > (int)sizeof args) break; memcpy(args + n, argv[i], l); n += l; }
+	SceUID id = sceKernelLoadModule(path, 0, NULL);
+	int st = 0, r = id;
+	if (id >= 0) r = sceKernelStartModule(id, n, args, &st, NULL);
+	if (r < 0) { sh("Failed to Load/Start module '%s' Error: 0x%08X\n", path, r); return ERR; }
+	SceKernelModuleInfo mi; memset(&mi, 0, sizeof mi); mi.size = sizeof mi;
+	sceKernelQueryModuleInfo(id, &mi);
+	sh("Load/Start %s UID: 0x%08X Name: %s\n", path, id, mi.name);
+	logf_("shell: ld %s -> UID %08X (%s)", path, id, mi.name);
+	return OK;
+}
+static int c_modlist(int argc, char **argv) {
+	(void)argc; (void)argv;
+	SceUID ids[128]; int n = 0;
+	sceKernelGetModuleIdList(ids, sizeof ids, &n);
+	for (int i = 0; i < n && i < 128; i++) {
+		SceKernelModuleInfo mi; memset(&mi, 0, sizeof mi); mi.size = sizeof mi;
+		if (sceKernelQueryModuleInfo(ids[i], &mi) >= 0) sh("UID: 0x%08X Attr: %04X - Name: %s\n", ids[i], mi.attribute, mi.name);
+	}
+	return OK;
+}
+static int c_modinfo(int argc, char **argv) {
+	(void)argc;
+	SceUID id = num(argv[1]);
+	if (argv[1][0] == '@' || !(argv[1][0] >= '0' && argv[1][0] <= '9')) {
+		SceModule *m = sceKernelFindModuleByName(argv[1][0] == '@' ? argv[1] + 1 : argv[1]);
+		id = m ? m->modid : -1;
+	}
+	SceKernelModuleInfo mi; memset(&mi, 0, sizeof mi); mi.size = sizeof mi;
+	int r = sceKernelQueryModuleInfo(id, &mi);
+	if (r < 0) { sh("Could not query module 0x%08X (%08X)\n", id, r); return ERR; }
+	sh("UID: 0x%08X Attr: 0x%04X - Name: %s\nEntry: 0x%08X - GP: 0x%08X - TextAddr: 0x%08X\nTextSize: 0x%08X - DataSize: 0x%08X - BssSize: 0x%08X\n",
+	   id, mi.attribute, mi.name, mi.entry_addr, mi.gp_value, mi.text_addr, mi.text_size, mi.data_size, mi.bss_size);
+	return OK;
+}
+static int c_meminfo(int argc, char **argv) {
+	(void)argc; (void)argv;
+	for (int p = 1; p <= 5; p++) {
+		int t = sceKernelPartitionTotalFreeMemSize(p), m = sceKernelPartitionMaxFreeMemSize(p);
+		if (t >= 0) sh("Partition %d: Free %d (%d KB), Max free block %d\n", p, t, t / 1024, m);
+	}
+	return OK;
+}
+static int c_thlist(int argc, char **argv) {
+	(void)argc; (void)argv;
+	SceUID ids[128]; int n = 0;
+	sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, 128, &n);
+	for (int i = 0; i < n && i < 128; i++) {
+		SceKernelThreadInfo ti; memset(&ti, 0, sizeof ti); ti.size = sizeof ti;
+		if (sceKernelReferThreadStatus(ids[i], &ti) >= 0)
+			sh("UID: 0x%08X - Name: %s - Attr %08X - Status %d - Pri %d - Entry 0x%08X\n", ids[i], ti.name, ti.attr, ti.status, ti.currentPriority, (unsigned)ti.entry);
+	}
+	return OK;
+}
+static int c_exprint(int argc, char **argv) { (void)argc; (void)argv; exc_print(out_line); return OK; }
+static int c_exlist(int argc, char **argv) { (void)argc; (void)argv; sh("Exceptions: %d\n", exc_count()); if (exc_count()) exc_print(out_line); return OK; }
+static int c_memprot(int argc, char **argv) { (void)argc; (void)argv; sh("pspurp-link: no memory protection (savemem reads RAM directly)\n"); return OK; }
+static int c_savemem(int argc, char **argv) {
+	(void)argc;
+	unsigned a = num(argv[1]), n = num(argv[2]);
+	unsigned p = a & 0x1FFFFFFF;
+	if (!((p >= 0x08000000 && p + n <= 0x0C000000) || (p >= 0x00010000 && p + n <= 0x00014000) || (p >= 0x04000000 && p + n <= 0x04200000))) {
+		sh("savemem: 0x%08X+%u not in RAM/VRAM/scratchpad\n", a, n); return ERR;
+	}
+	char path[200]; resolve(argv[3], path, sizeof path);
+	SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (fd < 0) { sh("savemem: open %s %08X\n", path, fd); return ERR; }
+	int w = sceIoWrite(fd, (void *)a, n);
+	sceIoClose(fd);
+	sh("Saved %d bytes to %s\n", w, path);
+	return w == (int)n ? OK : ERR;
+}
+static int c_cd(int argc, char **argv) {
+	char p[200];
+	if (argc < 2) { cwd_frame(); return OK; }
+	if (!strcmp(argv[1], ".")) { cwd_frame(); return OK; }
+	resolve(argv[1], p, sizeof p);
+	SceUID d = sceIoDopen(p);
+	if (d < 0) { sh("cd: %s: %08X\n", p, d); return ERR; }
+	sceIoDclose(d);
+	int l = strlen(p);
+	if (l && p[l - 1] != '/' && l < (int)sizeof p - 1) { p[l] = '/'; p[l + 1] = 0; }
+	strncpy(g_cwd, p, sizeof g_cwd - 1);
+	cwd_frame();
+	return OK;
+}
+static int c_pwd(int argc, char **argv) { (void)argc; (void)argv; sh("%s\n", g_cwd); return OK; }
+static int c_ls(int argc, char **argv) {
+	char p[200];
+	resolve(argc > 1 ? argv[1] : ".", p, sizeof p);
+	if (argc < 2) strncpy(p, g_cwd, sizeof p - 1);
+	SceUID d = sceIoDopen(p);
+	if (d < 0) { sh("ls: %s: %08X\n", p, d); return ERR; }
+	SceIoDirent e;
+	for (;;) {
+		memset(&e, 0, sizeof e);
+		if (sceIoDread(d, &e) <= 0) break;
+		sh("%s %10u %s\n", FIO_S_ISDIR(e.d_stat.st_mode) ? "d" : "-", (unsigned)e.d_stat.st_size, e.d_name);
+	}
+	sceIoDclose(d);
+	return OK;
+}
+static char cpbuf[64 * 1024] __attribute__((aligned(64)));
+static int c_cp(int argc, char **argv) {
+	(void)argc;
+	char s[200], d[200];
+	resolve(argv[1], s, sizeof s); resolve(argv[2], d, sizeof d);
+	SceUID in = sceIoOpen(s, PSP_O_RDONLY, 0);
+	if (in < 0) { sh("cp: %s: %08X\n", s, in); return ERR; }
+	SceUID out = sceIoOpen(d, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (out < 0) { sceIoClose(in); sh("cp: %s: %08X\n", d, out); return ERR; }
+	int tot = 0, r, w = 0;
+	unsigned t0 = now_ms();
+	while ((r = sceIoRead(in, cpbuf, sizeof cpbuf)) > 0) { w = sceIoWrite(out, cpbuf, r); if (w != r) break; tot += r; }
+	sceIoClose(in); sceIoClose(out);
+	sh("cp %s -> %s: %d bytes in %u ms\n", s, d, tot, now_ms() - t0);
+	return (r < 0 || w < 0) ? ERR : OK;
+}
+static int c_rm(int argc, char **argv) { (void)argc; char p[200]; resolve(argv[1], p, sizeof p); int r = sceIoRemove(p); if (r < 0) sh("rm: %s: %08X\n", p, r); return r < 0 ? ERR : OK; }
+static int c_rmdir(int argc, char **argv) { (void)argc; char p[200]; resolve(argv[1], p, sizeof p); int r = sceIoRmdir(p); if (r < 0) sh("rmdir: %s: %08X\n", p, r); return r < 0 ? ERR : OK; }
+static int c_mkdir(int argc, char **argv) { (void)argc; char p[200]; resolve(argv[1], p, sizeof p); int r = sceIoMkdir(p, 0777); if (r < 0) sh("mkdir: %s: %08X\n", p, r); return r < 0 ? ERR : OK; }
+static int c_rename(int argc, char **argv) {
+	(void)argc;
+	char a[200], b[200];
+	resolve(argv[1], a, sizeof a); resolve(argv[2], b, sizeof b);
+	int r = sceIoRename(a, b);
+	if (r < 0) sh("rename: %s -> %s: %08X\n", a, b, r);
+	return r < 0 ? ERR : OK;
+}
+#define LAUNCHER "ms0:/PSP/GAME/PSPURP/EBOOT.PBP"
+static int c_reset(int argc, char **argv) {
+	(void)argc; (void)argv;
+	char *av[2] = { g_bootfile, g_cwd };
+	sh("Resetting pspurp-link (%s)\n", g_bootfile);
+	link_loadexec(g_bootfile, 2, av);
+	return OK;
+}
+static int c_exit(int argc, char **argv) {
+	(void)argc; (void)argv;
+	char *av[2] = { LAUNCHER, "pspurp-return=dev" };
+	sh("Exiting to the PSPURP launcher\n");
+	link_loadexec(LAUNCHER, 2, av);
+	return OK;
+}
+static int c_exec(int argc, char **argv) {
+	char p[200];
+	resolve(argv[1], p, sizeof p);
+	char *av[8]; int n = 0;
+	av[n++] = p;
+	for (int i = 2; i < argc && n < 8; i++) av[n++] = argv[i];
+	sh("LoadExec %s\n", p);
+	link_loadexec(p, n, av);
+	return OK;
+}
+static int c_link(int argc, char **argv) { (void)argc; (void)argv; link_status(out_line); return OK; }
+static int c_help(int argc, char **argv);
+
+static const struct { const char *name, *syn; int min; int (*f)(int, char **); const char *help; } cmds[] = {
+	{"ldstart", "ld", 1, c_ld, "path [args]  load + start a PRX (argv[0] = path)"},
+	{"modexec", "exec", 1, c_exec, "eboot [args]  LoadExec an EBOOT (argv[0] = path)"},
+	{"modlist", "ml", 0, c_modlist, "list modules"},
+	{"modinfo", "mi", 1, c_modinfo, "uid|name  module info (TextAddr)"},
+	{"meminfo", "mf", 0, c_meminfo, "free memory per partition"},
+	{"thlist", "tl", 0, c_thlist, "list threads"},
+	{"exprint", "ep", 0, c_exprint, "last crash report"},
+	{"exlist", "exl", 0, c_exlist, "crash count + last report"},
+	{"savemem", "sm", 3, c_savemem, "addr size path  save RAM to a file"},
+	{"memprot", NULL, 1, c_memprot, "on|off (accepted, no effect)"},
+	{"cd", NULL, 0, c_cd, "dir"}, {"pwd", NULL, 0, c_pwd, ""}, {"ls", "dir", 0, c_ls, "[dir]"},
+	{"cp", NULL, 2, c_cp, "src dst"}, {"rm", "del", 1, c_rm, "file"}, {"rmdir", "rd", 1, c_rmdir, "dir"},
+	{"mkdir", "md", 1, c_mkdir, "dir"}, {"rename", "mv", 2, c_rename, "old new"},
+	{"reset", "r", 0, c_reset, "restart the plain link (bootstrap EBOOT): clean user memory"},
+	{"exit", "launcher", 0, c_exit, "LoadExec the PSPURP launcher"},
+	{"link", "version", 0, c_link, "pspurp-link flags + state"},
+	{"help", "?", 0, c_help, ""},
+};
+#define NCMD (int)(sizeof cmds / sizeof cmds[0])
+static int c_help(int argc, char **argv) {
+	(void)argc; (void)argv;
+	for (int i = 0; i < NCMD; i++) sh("%-8s %-8s %s\n", cmds[i].name, cmds[i].syn ? cmds[i].syn : "", cmds[i].help);
+	return OK;
+}
+
+static int read_cmd(unsigned char *cli, char **argv, int max_cli, int max_arg) {
+	int pos = 0, argc = 0;
+	unsigned char *start = cli;
+	for (;;) {
+		if (usbAsyncRead(ASYNC_SHELL, &cli[pos], 1) < 1) { sceKernelDelayThread(50000); continue; }
+		if (cli[pos] == 1) { cli[pos] = 0; break; }
+		if (pos < max_cli - 1) {
+			if (cli[pos] == 0 && argc < max_arg) { argv[argc++] = (char *)start; start = &cli[pos + 1]; }
+			pos++;
+		}
+	}
+	return argc;
+}
+
+int usbAsyncRegister(unsigned int chan, struct AsyncEndpoint *endp);
+int usbAsyncRead(unsigned int chan, unsigned char *data, int len);
+int usbWaitForConnect(void);
+
+void shell_start(void) {
+	static unsigned char cli[2048];
+	char *argv[16];
+	usbAsyncRegister(ASYNC_SHELL, &g_endp);
+	usbWaitForConnect();
+	logf_("shell: PC connected");
+	cwd_frame();
+	frame(0xFD, "0x%08X", 0);
+	for (;;) {
+		int argc = read_cmd(cli, argv, sizeof cli, 16);
+		if (argc <= 0) continue;
+		int i, r = ERR;
+		for (i = 0; i < NCMD; i++) if (!strcmp(argv[0], cmds[i].name) || (cmds[i].syn && !strcmp(argv[0], cmds[i].syn))) break;
+		if (i == NCMD) sh("Unknown command %s (pspurp-link: `help`)\n", argv[0]);
+		else if (argc - 1 < cmds[i].min) sh("%s: needs %d argument(s): %s\n", cmds[i].name, cmds[i].min, cmds[i].help);
+		else r = cmds[i].f(argc, argv);
+		frame(r == OK ? 0xFD : 0xFC, "0x%08X", 0);
+	}
+}

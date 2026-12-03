@@ -1,0 +1,55 @@
+/* pspurp-link: a minimal PSPLink replacement for PSPURP developer mode. BSD (see LICENSE.psplink for the
+ * PSPLink-derived files usb_hostfs.c, host_driver.c, usbhostfs.h, usbasync.h, kmode.S, exception_asm.S). */
+#ifndef PSPURP_LINK_H
+#define PSPURP_LINK_H
+#include <pspkernel.h>
+#include <stdarg.h>
+
+#define LINK_VERSION "0.1"
+
+/* Feature flags. Compile-time defaults (-DLINK_DEF_x=0/1), overridden at every load by <bootdir>/link.ini. */
+struct link_cfg {
+	int usb;        /* F1: USB function driver "USBHostFSDriver" (PID 0x1C9) + host0: (usbhostfs protocol) */
+	int shell;      /* F2: pspsh command channel (async channel 0); needs usb */
+	int tty;        /* F3: stdout/stderr -> PC (async channels 2/3); needs usb */
+	int crash;      /* F4: default exception handler -> crash report */
+	int powercb;    /* stop our USB at suspend, restart it 1.2 s after resume */
+	/* PSPLink extras that pspurp-link does NOT do by default (bisect helpers: turn on one at a time) */
+	int psplink_kprintf;   /* sceKernelRegisterDebugPutchar(NULL) + Kprintf enable bit in sysmem's debug flags */
+	int psplink_excpatch;  /* patch ExceptionManagerForKernel 0x565C0B0E (RegisterDefaultExceptionHandler) export */
+	int psplink_umd;       /* sceUmdActivate(1, "disc0:") */
+};
+extern struct link_cfg g_cfg;
+extern char g_bootfile[128];   /* argv[0]: the EBOOT `reset` restarts (our bootstrap) */
+extern char g_bootdir[128];    /* its folder: link.ini, link.log */
+extern char g_cwd[128];
+
+/* main.c */
+int  fmt(char *buf, int n, const char *f, ...);
+int  vfmt(char *buf, int n, const char *f, va_list ap);
+void logf_(const char *f, ...);         /* link.log (+ PC stdout when linked); buffered while suspended */
+void log_flush(void);
+unsigned now_ms(void);
+int  link_usb_up(char *out, int n);     /* USB: bus start, hostfs start, activate PID 0x1C9 */
+int  link_usb_down(char *out, int n);   /* USB: deactivate, hostfs stop, bus stop */
+void link_loadexec(const char *eboot, int argc, char **argv);   /* stops our USB, LoadExecVSHMs2 */
+void link_status(void (*out)(const char *line));
+
+/* shell.c */
+void shell_start(void);
+void sh(const char *f, ...);
+void sh_raw(const void *d, int n);
+
+/* exc.c */
+void exc_init(void);
+void exc_print(void (*out)(const char *line));
+int  exc_count(void);
+void exc_release(void);
+
+/* usb_hostfs.c (PSPLink usbhostfs fork) */
+int link_usb_register(void);
+int link_usb_unregister(void);
+int usb_connected(void);
+int usbAsyncWrite(unsigned int chan, const void *data, int len);
+int psplinkSetK1(int k1);
+#endif
