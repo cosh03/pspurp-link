@@ -21,6 +21,7 @@
 #include <pspstdio.h>
 #include <pspiofilemgr_kernel.h>
 #include <string.h>
+#include <stdlib.h>
 #include "link.h"
 #include "usbhostfs.h"
 
@@ -76,6 +77,8 @@ static char logbuf[6144];
 static int loglen;
 static SceUID logsema = -1;
 static volatile int pw_quiet;     /* [POWER] between suspend and 1.2 s after resume: no file / USB writes */
+int link_quiet(void) { return pw_quiet; }
+int g_xfer = 1;                   /* xfer engine (link.ini xfer=0 turns it off) */
 static void log_path(char *p, int n, const char *name) { fmt(p, n, "%s%s", g_bootdir, name); }
 void log_flush(void) {
 	if (pw_quiet || !loglen) return;
@@ -115,7 +118,7 @@ static void cfg_load(void) {
 		{"usb", &g_cfg.usb}, {"shell", &g_cfg.shell}, {"tty", &g_cfg.tty}, {"crash", &g_cfg.crash},
 		{"powercb", &g_cfg.powercb}, {"psplink_kprintf", &g_cfg.psplink_kprintf},
 		{"psplink_excpatch", &g_cfg.psplink_excpatch}, {"psplink_umd", &g_cfg.psplink_umd},
-		{"user_shell", &u_shell}, {"user_tty", &u_tty}, {"user_crash", &u_crash},
+		{"xfer", &g_xfer}, {"user_shell", &u_shell}, {"user_tty", &u_tty}, {"user_crash", &u_crash},
 	};
 	for (char *l = buf; l && *l; ) {
 		char *nl = strchr(l, '\n');
@@ -126,6 +129,13 @@ static void cfg_load(void) {
 				int kl = strlen(keys[i].k);
 				if (!strncmp(l, keys[i].k, kl) && l[kl] == '=') *keys[i].v = (l[kl + 1] == '1');
 			}
+		if (*l != '#') {   /* numbers: xfer engine */
+			static const struct { const char *k; int *v; } nkeys[] = { {"xfer_chunk", &g_xfer_chunk_kb}, {"xfer_bufs", &g_xfer_bufs} };
+			for (unsigned i = 0; i < sizeof nkeys / sizeof nkeys[0]; i++) {
+				int kl = strlen(nkeys[i].k);
+				if (!strncmp(l, nkeys[i].k, kl) && l[kl] == '=') *nkeys[i].v = strtoul(l + kl + 1, NULL, 10);
+			}
+		}
 		l = nl ? nl + 1 : 0;
 	}
 }
@@ -390,6 +400,8 @@ static int main_thread(SceSize args, void *argp) {
 		SceUID th = sceKernelCreateThread("PURPLinkPower", power_thread, 0x11, 0x2000, 0, NULL);
 		if (th >= 0) sceKernelStartThread(th, 0, NULL);
 	} else logf_("power: no callback (powercb=0): nobody in the link stops USB at suspend");
+	for (int i = 3; i < argc; i++) if (!strncmp(argv[i], "busy=", 5)) xfer_set_busy(argv[i] + 5);   /* the running game's folder */
+	if (g_cfg.usb && g_xfer) xfer_start();   /* batch transfer engine (tunnel), also in user mode */
 	log_flush();
 	if (g_cfg.shell && g_cfg.usb) shell_start();   /* never returns */
 	sceKernelExitDeleteThread(0);

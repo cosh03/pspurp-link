@@ -1319,3 +1319,81 @@ int link_usb_unregister(void)
 
 	return 0;
 }
+
+/* ---- pspurp-link tunnel (xfer.c): big direct receives into 64-byte aligned buffers, no bounce copy ---- */
+#define TUN_REQ_MAX (256*1024)   /* one USB receive request at most (multiple of 512) */
+static int read_direct(void *data, int size)
+{
+	int got = 0, ret;
+	u32 result;
+	while(got < size)
+	{
+		int n = size - got > TUN_REQ_MAX ? TUN_REQ_MAX : size - got;
+		if(set_bulkout_req((char *) data + got, n) < 0) return -1;
+		ret = sceKernelWaitEventFlag(g_transevent, USB_TRANSEVENT_BULKOUT_DONE, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &result, NULL);
+		if(ret != 0 || g_bulkout_req.retcode != 0 || g_bulkout_req.recvsize <= 0 || g_bulkout_req.recvsize > n) return -1;
+		got += g_bulkout_req.recvsize;
+		if(g_bulkout_req.recvsize < n && got < size) { /* short packet before the end: keep alignment by bouncing */
+			return -1;
+		}
+	}
+	return got;
+}
+
+/* buf: 64-byte aligned with maxlen rounded up to 64 bytes of room. Returns bytes (>= 0), TUN_NOCLIENT, TUN_EOF,
+ * or -3 when the USB exchange failed (unplugged / suspended / not connected). */
+int tun_recv(void *buf, int maxlen, int timeout_ms, unsigned *gen)
+{
+	struct HostFsTunRecvCmd cmd;
+	struct HostFsTunRecvResp resp;
+	int ret = -3;
+	if(!usb_connected() || ((u32) buf & 63)) return -3;
+	if(sceKernelWaitSema(g_mainsema, 1, NULL) < 0) return -3;
+	do
+	{
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cmd.magic = HOSTFS_MAGIC;
+		cmd.cmd.command = HOSTFS_CMD_TUN_RECV;
+		cmd.maxlen = maxlen;
+		cmd.timeout_ms = timeout_ms;
+		if(write_data(&cmd, sizeof(cmd)) != sizeof(cmd)) break;
+		if(read_data(&resp, sizeof(resp)) != sizeof(resp)) break;
+		if(resp.cmd.magic != HOSTFS_MAGIC || resp.cmd.command != HOSTFS_CMD_TUN_RECV) break;
+		if(gen) *gen = resp.gen;
+		if(resp.res > 0)
+		{
+			if(resp.res > maxlen || (int) resp.cmd.extralen != resp.res) break;
+			if(read_direct(buf, resp.res) != resp.res) break;
+		}
+		ret = resp.res;
+	}
+	while(0);
+	(void) sceKernelSignalSema(g_mainsema, 1);
+	return ret;
+}
+
+/* Returns len, TUN_NOCLIENT (client gone / replaced), TUN_EOF or -3 (USB failed). */
+int tun_send(const void *data, int len, unsigned gen)
+{
+	struct HostFsTunSendCmd cmd;
+	struct HostFsTunSendResp resp;
+	int ret = -3;
+	if(!usb_connected()) return -3;
+	if(sceKernelWaitSema(g_mainsema, 1, NULL) < 0) return -3;
+	do
+	{
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cmd.magic = HOSTFS_MAGIC;
+		cmd.cmd.command = HOSTFS_CMD_TUN_SEND;
+		cmd.cmd.extralen = len;
+		cmd.gen = gen;
+		if(write_data(&cmd, sizeof(cmd)) != sizeof(cmd)) break;
+		if(len > 0 && write_data(data, len) != len) break;
+		if(read_data(&resp, sizeof(resp)) != sizeof(resp)) break;
+		if(resp.cmd.magic != HOSTFS_MAGIC || resp.cmd.command != HOSTFS_CMD_TUN_SEND) break;
+		ret = resp.res;
+	}
+	while(0);
+	(void) sceKernelSignalSema(g_mainsema, 1);
+	return ret;
+}

@@ -1,11 +1,11 @@
 # pspurp_link.prx (kernel module). Flag defaults: make LINK_FLAGS="-DLINK_DEF_POWERCB=0" (link.ini overrides at load)
 TARGET = pspurp_link
-OBJS = main.o shell.o exc.o usb_hostfs.o host_driver.o kmode.o exception_asm.o exports.o
+OBJS = main.o shell.o xfer.o exc.o usb_hostfs.o host_driver.o kmode.o exception_asm.o exports.o
 USE_KERNEL_LIBS = 1
 INCDIR =
 CFLAGS = -Os -G0 -mno-gpopt -Wall -fno-builtin-printf -ggdb $(LINK_FLAGS)
 ASFLAGS = $(CFLAGS)
 LDFLAGS = -nodefaultlibs
-LIBS = -lpspusb_driver -lpspusbbus_driver -lpspumd_driver -lpsppower_driver -lpspsysmem_kernel_660
+LIBS = -lpspdisplay_driver -lpspusb_driver -lpspusbbus_driver -lpspumd_driver -lpsppower_driver -lpspsysmem_kernel_660
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build_prx.mak

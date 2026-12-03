@@ -1,0 +1,661 @@
+/* pspurp-link xfer engine: fast, safe batch file transfer over the usbhostfs tunnel. BSD.
+ *
+ * The PC tool connects to usbhostfs_pc's tunnel port (10008); the relay wakes us on async channel 4. Then the
+ * receiver thread pulls the PC's byte stream with big TUN_RECV requests into a ring of aligned buffers while
+ * the writer thread parses it and writes ms0: (USB and memory stick overlap). Replies are batched back with
+ * TUN_SEND. Wire format: see XFER.md (all little endian). Every PUT lands in <path>.part, is CRC32-checked,
+ * then renamed over <path>: an unplug / sleep / crash leaves only .part files (resumable by offset). */
+#include <pspkernel.h>
+#include <pspsdk.h>
+#include <pspsysmem_kernel.h>
+#include <pspiofilemgr.h>
+#include <string.h>
+#include "link.h"
+#include "usbhostfs.h"
+#include "usbasync.h"
+
+int tun_recv(void *buf, int maxlen, int timeout_ms, unsigned *gen);
+int tun_send(const void *data, int len, unsigned gen);
+int usbAsyncRegister(unsigned int chan, struct AsyncEndpoint *endp);
+int usbAsyncReadWithTimeout(unsigned int chan, unsigned char *data, int len, int timeout);
+void usbAsyncFlush(unsigned int chan);
+
+#define XF_MAGIC   0x31465850u   /* "PXF1" */
+#define XF_VERSION 1
+
+enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING };
+enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA };
+/* PUT flags */
+#define PF_CRC      0x01   /* crc field is valid: verify */
+#define PF_MTIME    0x02   /* set the file's mtime */
+#define PF_NOPART   0x04   /* write straight to path (caller stages the whole folder itself) */
+#define PF_READBACK 0x08   /* re-read the file from the card and check the CRC again */
+#define PF_SYNC     0x10   /* sceIoSync after this file */
+/* DELETE / MANIFEST flags */
+#define DF_RECURSIVE 0x01
+#define MF_RECURSIVE 0x01
+#define MF_HASH      0x02
+#define RF_OVERWRITE 0x01
+
+/* our status codes (PSP kernel errors pass through as they are) */
+#define XE_PATH     0x8F580001   /* path not allowed (not ms0:/ef0:, "..", too long) */
+#define XE_BUSY     0x8F580002   /* inside the running game's folder */
+#define XE_CRC      0x8F580003   /* CRC mismatch: file removed */
+#define XE_SIZE     0x8F580004   /* short data */
+#define XE_RESUME   0x8F580005   /* .part size != offset */
+#define XE_PROTO    0x8F580006   /* bad message */
+#define XE_ABORT    0x8F580007   /* session ended mid-file (.part kept) */
+#define XE_ROOT     0x8F580008   /* recursive delete too close to the root */
+
+struct xhdr { unsigned magic; unsigned short type, flags; unsigned seq, plen; } __attribute__((packed));
+
+/* ---- settings (link.ini: xfer_chunk=<KB>, xfer_bufs=<n>) ---- */
+int g_xfer_chunk_kb = 256, g_xfer_bufs = 3;
+
+/* ---- busy path: the running game's folder (set by the menu plugin / link argv[3]) ---- */
+static char g_busy[160];
+int pspurpLinkSetBusyPath(const char *p) {   /* exported; "" clears */
+	int k1 = psplinkSetK1(0);
+	if (!p) g_busy[0] = 0; else { strncpy(g_busy, p, sizeof g_busy - 1); g_busy[sizeof g_busy - 1] = 0; }
+	psplinkSetK1(k1);
+	return 0;
+}
+void xfer_set_busy(const char *p) { strncpy(g_busy, p, sizeof g_busy - 1); }
+static int in_launcher(void) { return sceKernelFindModuleByName("PSPURPLauncher") != NULL; }
+
+/* ---- CRC32 (zlib polynomial), slice-by-4 ---- */
+static unsigned crct[4][256];
+static void crc_init(void) {
+	for (unsigned i = 0; i < 256; i++) {
+		unsigned c = i;
+		for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+		crct[0][i] = c;
+	}
+	for (unsigned i = 0; i < 256; i++)
+		for (int t = 1; t < 4; t++) crct[t][i] = (crct[t - 1][i] >> 8) ^ crct[0][crct[t - 1][i] & 0xFF];
+}
+static unsigned crc_upd(unsigned crc, const unsigned char *p, unsigned n) {
+	crc = ~crc;
+	while (n && ((unsigned)p & 3)) { crc = crct[0][(crc ^ *p++) & 0xFF] ^ (crc >> 8); n--; }
+	while (n >= 4) {
+		crc ^= *(const unsigned *)p; p += 4; n -= 4;
+		crc = crct[3][crc & 0xFF] ^ crct[2][(crc >> 8) & 0xFF] ^ crct[1][(crc >> 16) & 0xFF] ^ crct[0][crc >> 24];
+	}
+	while (n--) crc = crct[0][(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+	return ~crc;
+}
+
+/* ---- time: unix seconds <-> ScePspDateTime (fields taken as UTC both ways) ---- */
+static void unix_to_dt(unsigned t, ScePspDateTime *d) {
+	unsigned s = t % 86400; int z = (int)(t / 86400) + 719468;
+	int era = z / 146097, doe = z - era * 146097;
+	int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+	int y = yoe + era * 400, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+	int dd = doy - (153 * mp + 2) / 5 + 1, mm = mp < 10 ? mp + 3 : mp - 9;
+	memset(d, 0, sizeof *d);
+	d->year = y + (mm <= 2); d->month = mm; d->day = dd;
+	d->hour = s / 3600; d->minute = s / 60 % 60; d->second = s % 60;
+}
+static unsigned dt_to_unix(const ScePspDateTime *d) {
+	int y = d->year, m = d->month, dd = d->day;
+	if (y < 1970 || m < 1 || m > 12) return 0;
+	y -= m <= 2;
+	int era = y / 400, yoe = y - era * 400, doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + dd - 1;
+	int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	return (unsigned)(era * 146097 + doe - 719468) * 86400u + d->hour * 3600 + d->minute * 60 + d->second;
+}
+
+/* ---- paths ---- */
+static int lc(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int has_prefix_ci(const char *s, const char *p) {
+	while (*p) { if (lc(*s) != lc(*p)) return 0; s++; p++; }
+	return 1;
+}
+/* inside dir (or dir itself) */
+static int under(const char *path, const char *dir) {
+	int n = strlen(dir);
+	while (n && dir[n - 1] == '/') n--;
+	for (int i = 0; i < n; i++) if (lc(path[i]) != lc(dir[i])) return 0;
+	return path[n] == 0 || path[n] == '/';
+}
+static int path_ok(const char *p) {
+	int n = strlen(p);
+	if (n < 6 || n > 230) return 0;
+	if (!has_prefix_ci(p, "ms0:/") && !has_prefix_ci(p, "ef0:/")) return 0;
+	for (const char *s = p + 4; *s; s++) {
+		if (s[0] == '/' && s[1] == '.' && s[2] == '.' && (s[3] == '/' || !s[3])) return 0;
+		if (s[0] == '/' && s[1] == '/') return 0;
+		if ((unsigned char)*s < 0x20 || *s == '\\') return 0;
+	}
+	return 1;
+}
+#define GAMES_DIR "ms0:/PSP/GAME/PSPURP/games"
+/* writes (put / delete / rename / mkdir) into the running game's folder are refused */
+static int busy(const char *p) {
+	if (g_busy[0]) return under(p, g_busy);
+	if (!in_launcher()) return under(p, GAMES_DIR);   /* in a game we don't know: every game folder is off limits */
+	return 0;
+}
+static int ncomp(const char *p) {   /* path components after the device: ms0:/PSP/GAME = 2 */
+	int n = 0; const char *s = strchr(p, ':'); if (!s) return 0;
+	for (s++; *s; s++) if (*s == '/' && s[1] && s[1] != '/') n++;
+	return n;
+}
+/* recursive delete: not the top levels, not PSPURP's own folders */
+static int protected_dir(const char *p) {
+	static const char *keep[] = { "ms0:/PSP/GAME/PSPURP", "ms0:/PSP/GAME/PSPURPLINK", "ms0:/PSP/GAME/PSPLINK", GAMES_DIR, "ms0:/PSP/PSPURP" };
+	int n = ncomp(p);
+	if (n < 2 || (under(p, "ms0:/PSP") && n < 3) || (under(p, "ef0:/PSP") && n < 3)) return 1;
+	for (unsigned i = 0; i < sizeof keep / sizeof keep[0]; i++) {
+		int l = strlen(keep[i]), m = strlen(p);
+		while (m && p[m - 1] == '/') m--;
+		if (m == l && under(p, keep[i])) return 1;
+	}
+	return 0;
+}
+static void mkdirs(const char *path, int include_last) {
+	char b[256]; int n = strlen(path);
+	if (n >= (int)sizeof b) return;
+	memcpy(b, path, n + 1);
+	char *c = strchr(b, ':'); if (!c) return;
+	for (char *s = c + 2; *s; s++) if (*s == '/') { *s = 0; sceIoMkdir(b, 0777); *s = '/'; }
+	if (include_last) sceIoMkdir(b, 0777);
+}
+
+/* ---- statistics (shell `xfer`) ---- */
+struct xstat { unsigned sessions, files, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96]; };
+static struct xstat st_last, st;
+
+/* ---- session ---- */
+static unsigned char *bufs[8];
+static int nbufs, chunk;
+static SceUID mem_blocks[2] = { -1, -1 };
+static SceUID sem_free = -1, sem_full = -1;
+static int q_idx[8], q_len[8], q_head, q_tail;     /* full queue (receiver -> writer) */
+static int f_idx[8], f_head, f_tail;               /* free queue (writer -> receiver) */
+static volatile int g_stop;
+static unsigned g_gen;
+static unsigned char scratch[32 * 1024] __attribute__((aligned(64)));   /* hashing, readback, GET */
+
+static void *alloc_aligned(int part, int size, int slot) {
+	SceUID id = sceKernelAllocPartitionMemory(part, "PURPXfer", PSP_SMEM_High, size + 64, NULL);
+	if (id < 0) return NULL;
+	mem_blocks[slot] = id;
+	return (void *)(((unsigned)sceKernelGetBlockHeadAddr(id) + 63) & ~63u);
+}
+static int alloc_bufs(void) {
+	int want_chunk = g_xfer_chunk_kb * 1024, want_n = g_xfer_bufs;
+	if (want_chunk < 32 * 1024) want_chunk = 32 * 1024;
+	if (want_chunk > TUN_MAX_RECV) want_chunk = TUN_MAX_RECV;
+	if (want_n < 2) want_n = 2;
+	if (want_n > 8) want_n = 8;
+	int launcher = in_launcher();
+	/* in the launcher: user memory first; in a game: kernel memory first, smaller */
+	int parts[2] = { launcher ? 2 : 1, launcher ? 1 : 2 };
+	for (int c = want_chunk; c >= 32 * 1024; c /= 2) {
+		for (int pi = 0; pi < 2; pi++) {
+			unsigned char *m = alloc_aligned(parts[pi], c * want_n + 64 * want_n, 0);
+			if (!m) continue;
+			chunk = c; nbufs = want_n;
+			for (int i = 0; i < nbufs; i++) bufs[i] = m + i * (c + 64);   /* +64: cache-line slack */
+			return 0;
+		}
+		if (!launcher && c <= 128 * 1024 && want_n > 2) want_n = 2;
+	}
+	return -1;
+}
+static void free_bufs(void) {
+	for (int i = 0; i < 2; i++) if (mem_blocks[i] >= 0) { sceKernelFreePartitionMemory(mem_blocks[i]); mem_blocks[i] = -1; }
+	nbufs = 0;
+}
+
+/* ---- output (PSP -> PC), batched ---- */
+static unsigned char obuf[8192] __attribute__((aligned(64)));
+static int olen, o_dead;
+static void o_flush(void) {
+	if (!olen || o_dead) { olen = 0; return; }
+	int r = tun_send(obuf, olen, g_gen);
+	if (r != olen) { o_dead = 1; g_stop = 1; }
+	olen = 0;
+}
+static void o_msg(int type, unsigned seq, const void *a, int na, const void *b, int nb) {
+	struct xhdr h = { XF_MAGIC, type, 0, seq, na + nb };
+	if (olen + (int)sizeof h + na + nb > (int)sizeof obuf) o_flush();
+	memcpy(obuf + olen, &h, sizeof h); olen += sizeof h;
+	if (na) { memcpy(obuf + olen, a, na); olen += na; }
+	if (nb) { memcpy(obuf + olen, b, nb); olen += nb; }
+}
+struct rresult { int status; unsigned crc; unsigned long long bytes; unsigned ms; } __attribute__((packed));
+static void o_result(unsigned seq, int status, unsigned crc, unsigned long long bytes, unsigned ms, const char *path) {
+	struct rresult r = { status, crc, bytes, ms };
+	o_msg(R_RESULT, seq, &r, sizeof r, path, path ? strlen(path) : 0);
+	if (status < 0) {
+		st.errors++; st.last_err = status;
+		if (path) { strncpy(st.err_path, path, sizeof st.err_path - 1); st.err_path[sizeof st.err_path - 1] = 0; }
+	}
+}
+struct rentry { int status; unsigned mode; unsigned long long size; unsigned mtime, crc; } __attribute__((packed));
+static void o_entry(unsigned seq, int status, int isdir, unsigned long long size, unsigned mtime, unsigned crc, const char *name) {
+	struct rentry e = { status, isdir ? 1u : 0u, size, mtime, crc };
+	o_msg(R_ENTRY, seq, &e, sizeof e, name, strlen(name));
+}
+
+/* ---- file helpers ---- */
+static int file_crc(SceUID fd, unsigned long long n, unsigned *crc) {
+	unsigned c = 0;
+	while (n) {
+		int k = n > sizeof scratch ? (int)sizeof scratch : (int)n;
+		int r = sceIoRead(fd, scratch, k);
+		if (r <= 0) return r < 0 ? r : XE_SIZE;
+		c = crc_upd(c, scratch, r); n -= r;
+	}
+	*crc = c;
+	return 0;
+}
+static int path_crc(const char *p, unsigned *crc, unsigned long long *size) {
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
+	if (fd < 0) return fd;
+	unsigned c = 0; unsigned long long n = 0; int r;
+	while ((r = sceIoRead(fd, scratch, sizeof scratch)) > 0) { c = crc_upd(c, scratch, r); n += r; }
+	sceIoClose(fd);
+	if (r < 0) return r;
+	*crc = c; if (size) *size = n;
+	return 0;
+}
+
+/* ---- PUT state ---- */
+static struct {
+	int active;              /* data phase */
+	SceUID fd;
+	unsigned long long left, size, done;
+	unsigned crc, want_crc, mtime, seq, flags, t0;
+	int err;                 /* != 0: discard the rest of the data, report err */
+	char path[240], part[248];
+} put;
+
+static void put_abort(void) {   /* session ended mid-file: keep the .part (resume by offset) */
+	if (put.active && put.fd >= 0) sceIoClose(put.fd);
+	put.active = 0; put.fd = -1;
+}
+static void put_finish(void) {
+	unsigned t;
+	int status = put.err;
+	if (put.fd >= 0) { t = now_ms(); int r = sceIoClose(put.fd); st.t_close += now_ms() - t; put.fd = -1; if (r < 0 && !status) status = r; }
+	const char *tmp = (put.flags & PF_NOPART) ? put.path : put.part;
+	if (!status && put.done != put.size) status = XE_SIZE;
+	if (!status && (put.flags & PF_CRC) && put.crc != put.want_crc) status = XE_CRC;
+	if (!status && (put.flags & PF_READBACK)) {
+		unsigned c = 0; unsigned long long n = 0;
+		int r = path_crc(tmp, &c, &n);
+		if (r < 0) status = r; else if (n != put.size || ((put.flags & PF_CRC) && c != put.want_crc)) status = XE_CRC;
+	}
+	if (status == XE_CRC || status == XE_SIZE) sceIoRemove(tmp);   /* bad data: never keep it */
+	if (!status && !(put.flags & PF_NOPART)) {
+		t = now_ms();
+		sceIoRemove(put.path);   /* FAT rename does not replace */
+		int r = sceIoRename(put.part, put.path);
+		st.t_rename += now_ms() - t;
+		if (r < 0) status = r;
+	}
+	if (!status && (put.flags & PF_MTIME) && put.mtime) {
+		t = now_ms();
+		SceIoStat s; memset(&s, 0, sizeof s);
+		unix_to_dt(put.mtime, &s.sce_st_mtime);
+		sceIoChstat(put.path, &s, 0x20);   /* FIO_CST_MT; failure is not fatal */
+		st.t_meta += now_ms() - t;
+	}
+	if (!status && (put.flags & PF_SYNC)) sceIoSync("ms0:", 0);
+	if (!status) { st.files++; }
+	o_result(put.seq, status, put.crc, put.done, now_ms() - put.t0, put.path);
+	put.active = 0;
+}
+/* payload: u64 size, u64 offset, u32 crc, u32 mtime, path */
+static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int n) {
+	memset(&put, 0, sizeof put);
+	put.fd = -1; put.seq = seq; put.flags = flags; put.t0 = now_ms();
+	if (n < 25) { put.err = XE_PROTO; put.active = 1; put_finish(); g_stop = 1; return; }
+	unsigned long long size, off;
+	memcpy(&size, pl, 8); memcpy(&off, pl + 8, 8);
+	memcpy(&put.want_crc, pl + 16, 4); memcpy(&put.mtime, pl + 20, 4);
+	int pn = n - 24; if (pn > (int)sizeof put.path - 1) pn = sizeof put.path - 1;
+	memcpy(put.path, pl + 24, pn); put.path[pn] = 0;
+	fmt(put.part, sizeof put.part, "%s.part", put.path);
+	put.size = size; put.left = off <= size ? size - off : 0; put.active = 1;
+	if (off > size) { put.err = XE_PROTO; goto check_end; }
+	if (!path_ok(put.path)) { put.err = XE_PATH; goto check_end; }
+	if (busy(put.path)) { put.err = XE_BUSY; goto check_end; }
+	const char *tmp = (flags & PF_NOPART) ? put.path : put.part;
+	unsigned t = now_ms();
+	if (off) {
+		put.fd = sceIoOpen(tmp, PSP_O_RDWR, 0777);
+		if (put.fd < 0) { put.err = XE_RESUME; goto check_end; }
+		long long end = sceIoLseek(put.fd, 0, PSP_SEEK_END);
+		if (end != (long long)off) { put.err = XE_RESUME; goto check_end; }
+		sceIoLseek(put.fd, 0, PSP_SEEK_SET);
+		int r = file_crc(put.fd, off, &put.crc);
+		if (r < 0) { put.err = r; goto check_end; }
+		sceIoLseek(put.fd, 0, PSP_SEEK_END);
+		put.done = off;
+	} else {
+		put.fd = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+		if (put.fd < 0) { mkdirs(put.path, 0); put.fd = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777); }
+		if (put.fd < 0) put.err = put.fd;
+	}
+	st.t_open += now_ms() - t;
+check_end:
+	if (put.err && put.fd >= 0) { sceIoClose(put.fd); put.fd = -1; }
+	if (!put.left) put_finish();
+}
+static void put_data(const unsigned char *p, int n) {
+	put.left -= n;
+	if (!put.err) {
+		put.crc = crc_upd(put.crc, p, n);
+		unsigned t = now_ms();
+		int w = sceIoWrite(put.fd, p, n);
+		st.t_write += now_ms() - t;
+		if (w != n) put.err = w < 0 ? w : (int)XE_SIZE;
+		else { put.done += n; st.bytes += n; }
+	}
+	if (!put.left) put_finish();
+}
+
+/* ---- other commands ---- */
+static int rm_tree(const char *p, int *count) {
+	SceUID d = sceIoDopen(p);
+	if (d < 0) return d;
+	static SceIoDirent e;   /* recursion shares it: name copied before descending */
+	int err = 0;
+	for (;;) {
+		memset(&e, 0, sizeof e);
+		if (sceIoDread(d, &e) <= 0) break;
+		if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
+		char c[256]; fmt(c, sizeof c, "%s/%s", p, e.d_name);
+		int r = FIO_S_ISDIR(e.d_stat.st_mode) ? rm_tree(c, count) : sceIoRemove(c);
+		if (r >= 0 && !FIO_S_ISDIR(e.d_stat.st_mode)) (*count)++;
+		if (r < 0 && !err) err = r;
+	}
+	sceIoDclose(d);
+	int r = sceIoRmdir(p);
+	return err ? err : r;
+}
+static int clean_parts(const char *p, int *count, int depth) {
+	if (depth > 16) return 0;
+	SceUID d = sceIoDopen(p);
+	if (d < 0) return d;
+	SceIoDirent e;
+	for (;;) {
+		memset(&e, 0, sizeof e);
+		if (sceIoDread(d, &e) <= 0) break;
+		if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
+		char c[256]; fmt(c, sizeof c, "%s/%s", p, e.d_name);
+		int l = strlen(e.d_name);
+		if (FIO_S_ISDIR(e.d_stat.st_mode)) clean_parts(c, count, depth + 1);
+		else if (l > 5 && !strcmp(e.d_name + l - 5, ".part") && !busy(c) && sceIoRemove(c) >= 0) (*count)++;
+	}
+	sceIoDclose(d);
+	return 0;
+}
+/* relative names below the manifest root */
+static int manifest_dir(unsigned seq, const char *root, const char *rel, unsigned flags, int depth, int *count) {
+	char p[256];
+	fmt(p, sizeof p, rel[0] ? "%s/%s" : "%s", root, rel);
+	SceUID d = sceIoDopen(p);
+	if (d < 0) return d;
+	SceIoDirent e;
+	for (;;) {
+		memset(&e, 0, sizeof e);
+		if (sceIoDread(d, &e) <= 0) break;
+		if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
+		char r[256]; fmt(r, sizeof r, rel[0] ? "%s/%s" : "%s%s", rel, e.d_name);
+		int isdir = FIO_S_ISDIR(e.d_stat.st_mode);
+		unsigned crc = 0; int s = 0;
+		if (!isdir && (flags & MF_HASH)) { char f[256]; fmt(f, sizeof f, "%s/%s", root, r); s = path_crc(f, &crc, NULL); }
+		o_entry(seq, s, isdir, e.d_stat.st_size, dt_to_unix(&e.d_stat.sce_st_mtime), crc, r);
+		(*count)++;
+		if (isdir && (flags & MF_RECURSIVE) && depth < 16) manifest_dir(seq, root, r, flags, depth + 1, count);
+	}
+	sceIoDclose(d);
+	return 0;
+}
+static void do_get(unsigned seq, const unsigned char *pl, int n) {
+	unsigned long long off, len;
+	char p[240];
+	if (n < 17) { o_result(seq, XE_PROTO, 0, 0, 0, NULL); return; }
+	memcpy(&off, pl, 8); memcpy(&len, pl + 8, 8);
+	int pn = n - 16; if (pn > (int)sizeof p - 1) pn = sizeof p - 1;
+	memcpy(p, pl + 16, pn); p[pn] = 0;
+	unsigned t0 = now_ms();
+	struct { int status; unsigned long long total, n; } __attribute__((packed)) dh = { 0, 0, 0 };
+	SceUID fd = path_ok(p) ? sceIoOpen(p, PSP_O_RDONLY, 0) : (SceUID)XE_PATH;
+	if (fd < 0) { dh.status = fd; o_msg(R_DATA, seq, &dh, sizeof dh, NULL, 0); o_result(seq, fd, 0, 0, 0, p); return; }
+	long long total = sceIoLseek(fd, 0, PSP_SEEK_END);
+	if (off > (unsigned long long)total) off = total;
+	if (!len || off + len > (unsigned long long)total) len = total - off;
+	sceIoLseek(fd, off, PSP_SEEK_SET);
+	dh.total = total; dh.n = len;
+	o_msg(R_DATA, seq, &dh, sizeof dh, NULL, 0);
+	o_flush();
+	unsigned crc = 0; unsigned long long sent = 0; int err = 0;
+	while (sent < len && !o_dead) {
+		int k = len - sent > sizeof scratch ? (int)sizeof scratch : (int)(len - sent);
+		int r = sceIoRead(fd, scratch, k);
+		if (r != k) { err = r < 0 ? r : (int)XE_SIZE; memset(scratch, 0, k); r = k; }   /* keep the stream in sync */
+		crc = crc_upd(crc, scratch, r);
+		if (tun_send(scratch, r, g_gen) != r) { o_dead = 1; g_stop = 1; break; }
+		sent += r;
+	}
+	sceIoClose(fd);
+	o_result(seq, err, crc, sent, now_ms() - t0, p);
+}
+static void str_arg(char *d, int dn, const unsigned char *s, int n) { if (n > dn - 1) n = dn - 1; memcpy(d, s, n); d[n] = 0; }
+
+static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
+	char p[240];
+	unsigned t0 = now_ms();
+	switch (h->type) {
+	case T_HELLO: {
+		struct { unsigned version, chunk, nbufs, flags; } __attribute__((packed)) r = { XF_VERSION, chunk, nbufs, in_launcher() ? 1u : 0u };
+		const char *b = g_busy[0] ? g_busy : (in_launcher() ? "" : GAMES_DIR);
+		o_msg(R_HELLO, h->seq, &r, sizeof r, b, strlen(b));
+		o_flush();
+		break; }
+	case T_PING: o_result(h->seq, 0, 0, 0, 0, NULL); o_flush(); break;
+	case T_PUT: put_begin(h->seq, h->flags, pl, n); break;
+	case T_DELETE: {
+		str_arg(p, sizeof p, pl, n);
+		int r, cnt = 0;
+		if (!path_ok(p)) r = XE_PATH;
+		else if (busy(p)) r = XE_BUSY;
+		else if (h->flags & DF_RECURSIVE) {
+			if (protected_dir(p)) r = XE_ROOT;
+			else { SceIoStat s; r = sceIoGetstat(p, &s); if (r >= 0) r = FIO_S_ISDIR(s.st_mode) ? rm_tree(p, &cnt) : sceIoRemove(p); }
+		} else {
+			char q[248]; fmt(q, sizeof q, "%s.part", p);
+			r = sceIoRemove(p);
+			if (sceIoRemove(q) >= 0 && r < 0) r = 0;
+			if (r < 0) { int d = sceIoRmdir(p); if (d >= 0) r = 0; }
+		}
+		o_result(h->seq, r < 0 ? r : 0, 0, cnt, now_ms() - t0, p);
+		break; }
+	case T_MKDIR: {
+		str_arg(p, sizeof p, pl, n);
+		int r = !path_ok(p) ? (int)XE_PATH : busy(p) ? (int)XE_BUSY : 0;
+		if (!r) { mkdirs(p, 1); SceIoStat s; r = sceIoGetstat(p, &s); if (r >= 0) r = FIO_S_ISDIR(s.st_mode) ? 0 : (int)0x80010014; }
+		o_result(h->seq, r, 0, 0, now_ms() - t0, p);
+		break; }
+	case T_RENAME: {
+		str_arg(p, sizeof p, pl, n);
+		int a = strlen(p);
+		char q[240]; str_arg(q, sizeof q, pl + a + 1, n - a - 1 > 0 ? n - a - 1 : 0);
+		int r = (!path_ok(p) || !path_ok(q)) ? (int)XE_PATH : (busy(p) || busy(q)) ? (int)XE_BUSY : 0;
+		if (!r) {
+			if (h->flags & RF_OVERWRITE) sceIoRemove(q);
+			mkdirs(q, 0);
+			r = sceIoRename(p, q);
+		}
+		o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, p);
+		break; }
+	case T_MANIFEST: {
+		str_arg(p, sizeof p, pl, n);
+		int cnt = 0, r = path_ok(p) ? manifest_dir(h->seq, p, "", h->flags, 0, &cnt) : (int)XE_PATH;
+		struct { int status; unsigned count; } __attribute__((packed)) d = { r < 0 ? r : 0, cnt };
+		o_msg(R_DONE, h->seq, &d, sizeof d, NULL, 0);
+		break; }
+	case T_STAT: {   /* NUL-separated paths; flags MF_HASH */
+		int i = 0, cnt = 0;
+		while (i < n) {
+			int l = 0; while (i + l < n && pl[i + l]) l++;
+			str_arg(p, sizeof p, pl + i, l); i += l + 1;
+			if (!p[0]) continue;
+			SceIoStat s; memset(&s, 0, sizeof s);
+			int r = path_ok(p) ? sceIoGetstat(p, &s) : (int)XE_PATH;
+			unsigned crc = 0;
+			if (r >= 0 && !FIO_S_ISDIR(s.st_mode) && (h->flags & MF_HASH)) r = path_crc(p, &crc, NULL);
+			o_entry(h->seq, r < 0 ? r : 0, r >= 0 && FIO_S_ISDIR(s.st_mode), s.st_size, dt_to_unix(&s.sce_st_mtime), crc, p);
+			cnt++;
+		}
+		struct { int status; unsigned count; } __attribute__((packed)) d = { 0, cnt };
+		o_msg(R_DONE, h->seq, &d, sizeof d, NULL, 0);
+		break; }
+	case T_GET: do_get(h->seq, pl, n); break;
+	case T_SYNC: { int r = sceIoSync("ms0:", 0); o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, NULL); o_flush(); break; }
+	case T_CLEAN: {
+		str_arg(p, sizeof p, pl, n);
+		int cnt = 0, r = path_ok(p) ? clean_parts(p, &cnt, 0) : (int)XE_PATH;
+		o_result(h->seq, r < 0 ? r : 0, 0, cnt, now_ms() - t0, p);
+		break; }
+	case T_BYE: {
+		int r = sceIoSync("ms0:", 0);
+		o_result(h->seq, r < 0 ? r : 0, 0, st.bytes, now_ms() - t0, NULL);
+		o_flush();
+		g_stop = 1;
+		break; }
+	default:
+		o_result(h->seq, XE_PROTO, 0, 0, 0, NULL);
+		o_flush();
+		g_stop = 1;
+	}
+}
+
+/* ---- stream parser (writer thread) ---- */
+static unsigned char hbuf[sizeof(struct xhdr)];
+static unsigned char pbuf[4096 + 64];
+static int hgot, pgot, ptotal, in_payload;
+static void parse(unsigned char *d, int n) {
+	while (n > 0 && !g_stop) {
+		if (put.active) {
+			int k = put.left < (unsigned long long)n ? (int)put.left : n;
+			put_data(d, k); d += k; n -= k;
+			continue;
+		}
+		if (!in_payload) {
+			int k = sizeof hbuf - hgot; if (k > n) k = n;
+			memcpy(hbuf + hgot, d, k); hgot += k; d += k; n -= k;
+			if (hgot < (int)sizeof hbuf) return;
+			struct xhdr *h = (struct xhdr *)hbuf;
+			if (h->magic != XF_MAGIC || h->plen > 4096) { o_result(h->seq, XE_PROTO, 0, 0, 0, NULL); o_flush(); g_stop = 1; return; }
+			in_payload = 1; pgot = 0; ptotal = h->plen;
+		}
+		int k = ptotal - pgot; if (k > n) k = n;
+		memcpy(pbuf + pgot, d, k); pgot += k; d += k; n -= k;
+		if (pgot < ptotal) return;
+		in_payload = 0; hgot = 0;
+		pbuf[ptotal] = 0;
+		do_cmd((struct xhdr *)hbuf, pbuf, ptotal);
+	}
+}
+
+static int writer_thread(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	for (;;) {
+		SceUInt tmo = 20000;
+		unsigned t = now_ms();
+		int r = sceKernelWaitSema(sem_full, 1, &tmo);
+		if (r < 0) { o_flush(); r = sceKernelWaitSema(sem_full, 1, NULL); }
+		st.t_wait_w += now_ms() - t;
+		if (r < 0) break;
+		int i = q_idx[q_head], n = q_len[q_head]; q_head = (q_head + 1) % 8;
+		if (i < 0) break;   /* end of stream */
+		if (!g_stop) parse(bufs[i], n);
+		f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8;
+		sceKernelSignalSema(sem_free, 1);
+	}
+	if (put.active) put_abort();
+	o_flush();
+	return 0;
+}
+
+static void session(void) {
+	memset(&st, 0, sizeof st);
+	unsigned t0 = now_ms();
+	g_stop = 0; o_dead = 0; olen = 0; hgot = pgot = in_payload = 0; put.active = 0; put.fd = -1;
+	if (alloc_bufs() < 0) { logf_("xfer: no memory for buffers"); return; }
+	sem_free = sceKernelCreateSema("PURPXferFree", 0, nbufs, nbufs, NULL);
+	sem_full = sceKernelCreateSema("PURPXferFull", 0, 0, 8, NULL);
+	q_head = q_tail = f_head = f_tail = 0;
+	for (int i = 0; i < nbufs; i++) { f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8; }
+	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, 0x12, 0x8000, 0, NULL);
+	sceKernelStartThread(wt, 0, NULL);
+	int end = 0, idle = 0;
+	g_gen = 0;
+	while (!end) {
+		unsigned t = now_ms();
+		sceKernelWaitSema(sem_free, 1, NULL);
+		st.t_wait_usb += now_ms() - t;
+		int i = f_idx[f_head]; f_head = (f_head + 1) % 8;
+		unsigned gen = 0;
+		int r = g_stop ? TUN_EOF : link_quiet() ? -3 : tun_recv(bufs[i], chunk, 50, &gen);
+		if (r > 0 && g_gen && gen != g_gen) r = TUN_EOF;   /* another client: this session is over */
+		if (r > 0) {
+			if (!g_gen) g_gen = gen;
+			st.recvs++; idle = 0;
+			q_idx[q_tail] = i; q_len[q_tail] = r; q_tail = (q_tail + 1) % 8;
+			sceKernelSignalSema(sem_full, 1);
+			continue;
+		}
+		f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8;   /* give it back */
+		sceKernelSignalSema(sem_free, 1);
+		if (r == 0) {
+			if (!g_gen) g_gen = gen;
+			if (++idle > 600) end = 1;   /* 30+ s of silence: the PC tool is gone */
+			continue;
+		}
+		end = 1;   /* EOF, no client, USB gone, suspend */
+	}
+	q_idx[q_tail] = -1; q_len[q_tail] = 0; q_tail = (q_tail + 1) % 8;
+	sceKernelSignalSema(sem_full, 1);
+	sceKernelWaitThreadEnd(wt, NULL);
+	sceKernelDeleteThread(wt);
+	sceKernelDeleteSema(sem_free); sceKernelDeleteSema(sem_full);
+	free_bufs();
+	st.ms = now_ms() - t0; st.sessions = st_last.sessions + 1;
+	st_last = st;
+	logf_("xfer: session %u: %u files, %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d",
+	      st.sessions, st.files, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs);
+	log_flush();
+}
+
+static struct AsyncEndpoint wake_ep;
+static int xfer_thread(SceSize args, void *argp) {
+	(void)args; (void)argp;
+	crc_init();
+	usbAsyncRegister(TUN_WAKE_CHAN, &wake_ep);
+	for (;;) {
+		unsigned char c[64];
+		if (usbAsyncReadWithTimeout(TUN_WAKE_CHAN, c, sizeof c, 5000000) <= 0) continue;
+		if (link_quiet() || !usb_connected()) continue;
+		session();
+		usbAsyncFlush(TUN_WAKE_CHAN);   /* wakes during the session are stale; a new client sends a new one */
+	}
+	return 0;
+}
+void xfer_start(void) {
+	SceUID th = sceKernelCreateThread("PURPXfer", xfer_thread, 0x12, 0x2000, 0, NULL);
+	if (th >= 0) sceKernelStartThread(th, 0, NULL);
+}
+void xfer_status(void (*out)(const char *line)) {
+	char b[300];
+	fmt(b, sizeof b, "xfer: chunk %dK x %d, busy path '%s', in launcher %d", g_xfer_chunk_kb, g_xfer_bufs, g_busy, in_launcher()); out(b);
+	fmt(b, sizeof b, "last session %u: %u files, %u bytes, %u ms, %u recvs, %u errors (last %08X %s)", st_last.sessions, st_last.files, st_last.bytes, st_last.ms, st_last.recvs, st_last.errors, st_last.last_err, st_last.err_path); out(b);
+	fmt(b, sizeof b, "ms: open %u write %u close %u rename %u meta %u; waits: receiver for buffer %u, writer for data %u", st_last.t_open, st_last.t_write, st_last.t_close, st_last.t_rename, st_last.t_meta, st_last.t_wait_usb, st_last.t_wait_w); out(b);
+}

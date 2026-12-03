@@ -40,6 +40,14 @@ void shell_start(void);
 void sh(const char *f, ...);
 void sh_raw(const void *d, int n);
 
+/* xfer.c: batch transfer engine over the usbhostfs tunnel (XFER.md) */
+extern int g_xfer, g_xfer_chunk_kb, g_xfer_bufs;
+int  link_quiet(void);   /* main.c: suspended / just resumed: no USB or file writes */
+void xfer_start(void);
+void xfer_set_busy(const char *path);
+void xfer_status(void (*out)(const char *line));
+int  pspurpLinkSetBusyPath(const char *path);
+
 /* exc.c */
 void exc_init(void);
 void exc_print(void (*out)(const char *line));
