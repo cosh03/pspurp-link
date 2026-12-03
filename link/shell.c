@@ -309,10 +309,10 @@ static int c_scrshot(int argc, char **argv) {
 }
 static int c_link(int argc, char **argv) { (void)argc; (void)argv; link_status(out_line); return OK; }
 /* clock                                   -> utc=<unix> tz=<min> dst=<0|1>
- * clock set <unix|-> [tz_min|-] [dst|-] [force]   (- = keep; refused in a game unless force) */
+ * clock set <unix|-> [tz_min|-] [dst|-] [manual]  (- = keep; launcher only; clock_sync=0 needs manual) */
 static int c_clock(int argc, char **argv) {
 	if (argc >= 3 && !strcmp(argv[1], "set")) {
-		int force = !strcmp(argv[argc - 1], "force");
+		int force = !strcmp(argv[argc - 1], "manual");
 		int n = force ? argc - 1 : argc;
 		unsigned long long u = strcmp(argv[2], "-") ? strtoul(argv[2], NULL, 10) : 0;
 		int tz = (n > 3 && strcmp(argv[3], "-")) ? (int)strtol(argv[3], NULL, 10) : CLOCK_KEEP;
@@ -348,7 +348,7 @@ static const struct { const char *name, *syn; int min; int (*f)(int, char **); c
 	{"exit", "launcher", 0, c_exit, "LoadExec the PSPURP launcher"},
 	{"link", "version", 0, c_link, "pspurp-link flags + state"},
 	{"scrshot", "ss", 1, c_scrshot, "host0:/x.bmp [pri] [force]  screenshot (BMP; refused during movies unless force)"},
-	{"clock", NULL, 0, c_clock, "[set <unix|-> [tz_min|-] [dst|-] [force]]  PSP clock (UTC) + XMB time zone"},
+	{"clock", NULL, 0, c_clock, "[set <unix|-> [tz_min|-] [dst|-] [manual]]  PSP clock (UTC) + XMB time zone"},
 	{"xfer", NULL, 0, c_xfer, "batch transfer engine: last session stats"},
 	{"help", "?", 0, c_help, ""},
 };

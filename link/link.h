@@ -52,7 +52,7 @@ int  pspurpLinkSetBusyPath(const char *path);
 /* clock.c: RTC (UTC) + XMB time zone (registry /CONFIG/DATE time_zone_offset, summer_time) */
 #define CLOCK_KEEP (-100000)
 int link_clock_get(unsigned long long *unix_s, int *tz_min, int *dst);
-int link_clock_set(unsigned long long unix_s, int tz_min, int dst, int force);
+int link_clock_set(unsigned long long unix_s, int tz_min, int dst, int manual);
 
 /* exc.c */
 void exc_init(void);

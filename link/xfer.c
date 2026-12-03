@@ -486,7 +486,7 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		o_flush();
 		break; }
 	case T_PING: o_result(h->seq, 0, 0, 0, 0, NULL); o_flush(); break;
-	case T_CLOCK: {   /* payload empty = read; else {u64 unix(0 keep), i32 tz(CLOCK_KEEP), i32 dst(-1)}; flags 1 = force */
+	case T_CLOCK: {   /* payload empty = read; else {u64 unix(0 keep), i32 tz(CLOCK_KEEP), i32 dst(-1)}; flags 1 = manual */
 		int r = 0;
 		if (n >= 16) {
 			unsigned long long u; int tz, dst;

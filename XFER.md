@@ -40,12 +40,12 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 | 10 CLEAN | dir: delete `*.part` below it | R_RESULT (bytes = count) |
 | 11 BYE | - (syncs, ends the session) | R_RESULT |
 | 12 PING | - | R_RESULT |
-| 13 CLOCK | empty = read; or `u64 unix(0 keep), i32 tz_min(-100000 keep), i32 dst(-1 keep)`, flags 1 = force | R_CLOCK `{i32 status, u64 unix, i32 tz_min, i32 dst}` |
+| 13 CLOCK | empty = read; or `u64 unix(0 keep), i32 tz_min(-100000 keep), i32 dst(-1 keep)`, flags 1 = manual | R_CLOCK `{i32 status, u64 unix, i32 tz_min, i32 dst}` |
 
 R_RESULT `{i32 status, u32 crc, u64 bytes, u32 ms}` + path. R_ENTRY `{i32 status, u32 mode(1=dir), u64 size,
 u32 mtime, u32 crc}` + name. R_DONE `{i32 status, u32 count}`. Status: 0, a PSP kernel error 0x8001xxxx (newlib
 errno: 02 not found, 1C card full, ...) or 0x8F58000n: 1 bad path, 2 busy (running game's folder), 3 CRC
-mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root, 9 value out of range.
+mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root, 9 value out of range, 10 clock sync off.
 
 PUT flags: 1 verify CRC32 (zlib), 2 set mtime, 4 no `.part` (write the final name; for a staging folder the
 caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file, 32 `<path>` is known not to exist
@@ -71,8 +71,11 @@ caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync af
 
 CLOCK (and the shell's `clock [set <unix|-> [tz_min|-] [dst|-] [force]]`) reads/sets the RTC in UTC
 (sceRtc_driver 0x9763C138 sceRtcSetCurrentTick, 6.60/6.61 NID) and the XMB's `/CONFIG/DATE` registry keys
-`time_zone_offset` (minutes, -720..840, multiple of 15) and `summer_time` (0/1). Years 2000-2100. Refused
-inside a game (no PSPURPLauncher module) unless forced. The XMB reads the registry when it starts.
+`time_zone_offset` (minutes, -720..840, multiple of 15) and `summer_time` (0/1). Years 2000-2100. Only while
+the launcher runs (PSPURPLauncher module), never in a game (0x8F580002). With `clock_sync=0` in
+ms0:/PSP/GAME/PSPURP/state.txt (launcher setting "Sync clock with PC") only a manual request (flag 1: the PC's
+Fix button) is done, else 0x8F58000A. The launcher notices the RTC jump and journals it. The XMB reads the
+registry when it starts.
 
 ## Measured (PSP Street, card ~87% full, 2026-12-03)
 

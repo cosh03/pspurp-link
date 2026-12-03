@@ -36,9 +36,28 @@ int link_clock_get(unsigned long long *unix_s, int *tz_min, int *dst) {
 	return 0;
 }
 
-/* unix_s 0 = keep the clock; tz_min CLOCK_KEEP = keep; dst < 0 = keep. Refused inside a game unless force. */
-int link_clock_set(unsigned long long unix_s, int tz_min, int dst, int force) {
-	if (!force && !sceKernelFindModuleByName("PSPURPLauncher")) return (int)0x8F580002;   /* XE_BUSY */
+/* launcher setting "Sync clock with PC": ms0:/PSP/GAME/PSPURP/state.txt line clock_sync=0 turns automatic sets
+ * off (a missing line = on) */
+static int clock_sync_on(void) {
+	char b[2048];
+	SceUID fd = sceIoOpen("ms0:/PSP/GAME/PSPURP/state.txt", PSP_O_RDONLY, 0);
+	if (fd < 0) return 1;
+	int n = sceIoRead(fd, b, sizeof b - 1);
+	sceIoClose(fd);
+	if (n <= 0) return 1;
+	b[n] = 0;
+	for (char *l = b; l && *l; ) {
+		if (!strncmp(l, "clock_sync=", 11)) return l[11] != '0';
+		l = strchr(l, '\n'); if (l) l++;
+	}
+	return 1;
+}
+
+/* unix_s 0 = keep the clock; tz_min CLOCK_KEEP = keep; dst < 0 = keep. Only while the launcher runs (never in a
+ * game); with clock_sync=0 only a manual request (the PC's Fix button) goes through. */
+int link_clock_set(unsigned long long unix_s, int tz_min, int dst, int manual) {
+	if (!sceKernelFindModuleByName("PSPURPLauncher")) return (int)0x8F580002;   /* XE_BUSY: a game runs */
+	if (!manual && !clock_sync_on()) return (int)0x8F58000A;                    /* XE_OFF */
 	if (unix_s && (unix_s < 946684800ULL || unix_s > 4102444800ULL)) return (int)0x8F580009;   /* 2000..2100 */
 	if (tz_min != CLOCK_KEEP && (tz_min < -720 || tz_min > 840 || tz_min % 15)) return (int)0x8F580009;
 	if (dst > 1) return (int)0x8F580009;
@@ -59,6 +78,6 @@ int link_clock_set(unsigned long long unix_s, int tz_min, int dst, int force) {
 		sceRegCloseRegistry(h);
 		if (r < 0) return r;
 	}
-	logf_("clock: set unix %u tz %d dst %d (force %d)", (unsigned)unix_s, tz_min, dst, force);
+	logf_("clock: set unix %u tz %d dst %d (%s)", (unsigned)unix_s, tz_min, dst, manual ? "manual" : "auto");
 	return 0;
 }
