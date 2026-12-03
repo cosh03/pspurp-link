@@ -32,7 +32,7 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 | 2 PUT | `u64 size, u64 offset, u32 crc32, u32 mtime` + path; then exactly size-offset raw bytes | R_RESULT |
 | 3 DELETE | path (flags 1 = recursive tree; refused for `ms0:/X`, `ms0:/PSP/X` and PSPURP's own folders) | R_RESULT (bytes = files removed) |
 | 4 MKDIR | path (mkdir -p) | R_RESULT |
-| 5 RENAME | old\0new (flags 1 = overwrite a file) | R_RESULT |
+| 5 RENAME | old\0new in the SAME folder (flags 1 = overwrite a file); across folders: 0x8F58000C (the PSP's FAT rename would rename in place and say ok) | R_RESULT |
 | 6 MANIFEST | dir (flags 1 recursive, 2 CRC every file) | R_ENTRY per item (relative name), R_DONE |
 | 7 STAT | paths\0paths... (flags 2 = CRC) | R_ENTRY per path (absolute), R_DONE |
 | 8 GET | `u64 offset, u64 len(0=all)` + path | R_DATA `{i32 status, u64 total, u64 n}` + n raw bytes, then R_RESULT (crc) |
@@ -46,7 +46,7 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 R_RESULT `{i32 status, u32 crc, u64 bytes, u32 ms}` + path. R_ENTRY `{i32 status, u32 mode(1=dir), u64 size,
 u32 mtime, u32 crc}` + name. R_DONE `{i32 status, u32 count}`. Status: 0, a PSP kernel error 0x8001xxxx (newlib
 errno: 02 not found, 1C card full, ...) or 0x8F58000n: 1 bad path, 2 busy (running game's folder), 3 CRC
-mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root, 9 value out of range, 10 clock sync off.
+mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root, 9 value out of range, 10 clock sync off, 11 no space, 12 rename across folders.
 
 PUT flags: 1 verify CRC32 (zlib), 2 set mtime, 4 no `.part` (write the final name; for a staging folder the
 caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file, 32 `<path>` is known not to exist

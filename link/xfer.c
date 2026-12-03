@@ -48,6 +48,7 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 #define XE_PROTO    0x8F580006   /* bad message */
 #define XE_ABORT    0x8F580007   /* session ended mid-file (.part kept) */
 #define XE_ROOT     0x8F580008   /* recursive delete too close to the root */
+#define XE_XDIR     0x8F58000C   /* rename across folders (the FAT driver would rename in place) */
 
 struct xhdr { unsigned magic; unsigned short type, flags; unsigned seq, plen; } __attribute__((packed));
 
@@ -558,9 +559,14 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		int a = strlen(p);
 		char q[240]; str_arg(q, sizeof q, pl + a + 1, n - a - 1 > 0 ? n - a - 1 : 0);
 		int r = (!path_ok(p) || !path_ok(q)) ? (int)XE_PATH : (busy(p) || busy(q)) ? (int)XE_BUSY : 0;
+		if (!r) {   /* FAT rename across folders renames IN PLACE under the new name and says ok: refuse it */
+			const char *sp = strrchr(p, '/'), *sq = strrchr(q, '/');
+			int lp = sp ? sp - p : 0, lq = sq ? sq - q : 0;
+			if (lp != lq) r = XE_XDIR;
+			for (int i = 0; !r && i < lp; i++) if (lc(p[i]) != lc(q[i])) r = XE_XDIR;
+		}
 		if (!r) {
 			if (h->flags & RF_OVERWRITE) sceIoRemove(q);
-			mkdirs(q, 0);
 			r = sceIoRename(p, q);
 		}
 		o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, p);
