@@ -308,6 +308,24 @@ static int c_scrshot(int argc, char **argv) {
 	return OK;
 }
 static int c_link(int argc, char **argv) { (void)argc; (void)argv; link_status(out_line); return OK; }
+/* clock                                   -> utc=<unix> tz=<min> dst=<0|1>
+ * clock set <unix|-> [tz_min|-] [dst|-] [force]   (- = keep; refused in a game unless force) */
+static int c_clock(int argc, char **argv) {
+	if (argc >= 3 && !strcmp(argv[1], "set")) {
+		int force = !strcmp(argv[argc - 1], "force");
+		int n = force ? argc - 1 : argc;
+		unsigned long long u = strcmp(argv[2], "-") ? strtoul(argv[2], NULL, 10) : 0;
+		int tz = (n > 3 && strcmp(argv[3], "-")) ? (int)strtol(argv[3], NULL, 10) : CLOCK_KEEP;
+		int dst = (n > 4 && strcmp(argv[4], "-")) ? (int)strtol(argv[4], NULL, 10) : -1;
+		int r = link_clock_set(u, tz, dst, force);
+		if (r < 0) { sh("clock set: %08X\n", r); return ERR; }
+	}
+	unsigned long long u; int tz, dst;
+	int r = link_clock_get(&u, &tz, &dst);
+	if (r < 0) { sh("clock: %08X\n", r); return ERR; }
+	sh("utc=%u tz=%d dst=%d\n", (unsigned)u, tz, dst);
+	return OK;
+}
 static int c_xfer(int argc, char **argv) { (void)argc; (void)argv; xfer_status(out_line); return OK; }
 static int c_help(int argc, char **argv);
 
@@ -330,6 +348,7 @@ static const struct { const char *name, *syn; int min; int (*f)(int, char **); c
 	{"exit", "launcher", 0, c_exit, "LoadExec the PSPURP launcher"},
 	{"link", "version", 0, c_link, "pspurp-link flags + state"},
 	{"scrshot", "ss", 1, c_scrshot, "host0:/x.bmp [pri] [force]  screenshot (BMP; refused during movies unless force)"},
+	{"clock", NULL, 0, c_clock, "[set <unix|-> [tz_min|-] [dst|-] [force]]  PSP clock (UTC) + XMB time zone"},
 	{"xfer", NULL, 0, c_xfer, "batch transfer engine: last session stats"},
 	{"help", "?", 0, c_help, ""},
 };

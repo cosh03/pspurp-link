@@ -23,8 +23,8 @@ void usbAsyncFlush(unsigned int chan);
 #define XF_MAGIC   0x31465850u   /* "PXF1" */
 #define XF_VERSION 1
 
-enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING };
-enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA };
+enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK };
+enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK };
 /* PUT flags */
 #define PF_CRC      0x01   /* crc field is valid: verify */
 #define PF_MTIME    0x02   /* set the file's mtime */
@@ -486,6 +486,19 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		o_flush();
 		break; }
 	case T_PING: o_result(h->seq, 0, 0, 0, 0, NULL); o_flush(); break;
+	case T_CLOCK: {   /* payload empty = read; else {u64 unix(0 keep), i32 tz(CLOCK_KEEP), i32 dst(-1)}; flags 1 = force */
+		int r = 0;
+		if (n >= 16) {
+			unsigned long long u; int tz, dst;
+			memcpy(&u, pl, 8); memcpy(&tz, pl + 8, 4); memcpy(&dst, pl + 12, 4);
+			r = link_clock_set(u, tz, dst, h->flags & 1);
+		}
+		unsigned long long cu = 0; int ctz = 0, cdst = 0;
+		int g = link_clock_get(&cu, &ctz, &cdst);
+		struct { int status; unsigned long long unix_s; int tz, dst; } __attribute__((packed)) c = { r ? r : (g < 0 ? g : 0), cu, ctz, cdst };
+		o_msg(R_CLOCK, h->seq, &c, sizeof c, NULL, 0);
+		o_flush();
+		break; }
 	case T_PUT: put_begin(h->seq, h->flags, pl, n); break;
 	case T_DELETE: {
 		str_arg(p, sizeof p, pl, n);
