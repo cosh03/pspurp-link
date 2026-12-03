@@ -47,6 +47,8 @@ char g_bootfile[128] = "ms0:/PSP/GAME/PSPURPLINK/EBOOT.PBP";
 char g_bootdir[128] = "ms0:/PSP/GAME/PSPURPLINK/";
 char g_cwd[128] = "host0:/";
 static int g_pspurp;              /* argv[2] == "pspurp": loaded by the launcher / menu plugin */
+int g_user;                       /* argv[3] == "user": the everyday link (see main_thread) */
+static int u_shell, u_tty, u_crash;   /* link.ini user_shell= / user_tty= / user_crash=: extras in user mode */
 
 int pspurpLinkVersion(void) { return 0x0001; }   /* exported: a 2nd load fails with 0x8002013B (lib exists) */
 
@@ -113,6 +115,7 @@ static void cfg_load(void) {
 		{"usb", &g_cfg.usb}, {"shell", &g_cfg.shell}, {"tty", &g_cfg.tty}, {"crash", &g_cfg.crash},
 		{"powercb", &g_cfg.powercb}, {"psplink_kprintf", &g_cfg.psplink_kprintf},
 		{"psplink_excpatch", &g_cfg.psplink_excpatch}, {"psplink_umd", &g_cfg.psplink_umd},
+		{"user_shell", &u_shell}, {"user_tty", &u_tty}, {"user_crash", &u_crash},
 	};
 	for (char *l = buf; l && *l; ) {
 		char *nl = strchr(l, '\n');
@@ -330,7 +333,7 @@ void link_loadexec(const char *eboot, int argc, char **argv) {
 
 void link_status(void (*out)(const char *line)) {
 	char l[200];
-	fmt(l, sizeof l, "pspurp-link %s  boot %s  cwd %s  loaded by %s", LINK_VERSION, g_bootfile, g_cwd, g_pspurp ? "launcher/menu" : "bootstrap");
+	fmt(l, sizeof l, "pspurp-link %s  boot %s  cwd %s  loaded by %s  mode %s", LINK_VERSION, g_bootfile, g_cwd, g_pspurp ? "launcher/menu" : "bootstrap", g_user ? "user" : "dev");
 	out(l);
 	fmt(l, sizeof l, "flags: usb=%d shell=%d tty=%d crash=%d powercb=%d psplink_kprintf=%d psplink_excpatch=%d psplink_umd=%d",
 	    g_cfg.usb, g_cfg.shell, g_cfg.tty, g_cfg.crash, g_cfg.powercb, g_cfg.psplink_kprintf, g_cfg.psplink_excpatch, g_cfg.psplink_umd);
@@ -362,7 +365,16 @@ static int main_thread(SceSize args, void *argp) {
 		if (sceIoGetstat(p, &st) >= 0 && st.st_size > 65536) { sceIoRemove(o); sceIoRename(p, o); }
 	}
 	cfg_load();
-	logf_("---- pspurp-link %s start: boot %s, loaded by %s", LINK_VERSION, g_bootfile, g_pspurp ? "launcher/menu" : "bootstrap");
+	/* argv[3]: "user" = the everyday link the launcher / menu load for everyone while the cable is in: host0: +
+	 * its own power callback; shell, tty and crash capture only when link.ini says user_<flag>=1, the PSPLink
+	 * bisect extras never. "dev" (developer mode) or nothing (bootstrap EBOOT) = link.ini as it is. */
+	g_user = argc > 3 && !strcmp(argv[3], "user");
+	if (g_user) {
+		g_cfg.shell = u_shell; g_cfg.tty = u_tty; g_cfg.crash = u_crash;
+		g_cfg.psplink_kprintf = g_cfg.psplink_excpatch = g_cfg.psplink_umd = 0;
+	}
+	logf_("---- pspurp-link %s start: boot %s, loaded by %s, mode %s", LINK_VERSION, g_bootfile,
+	      g_pspurp ? "launcher/menu" : "bootstrap", g_user ? "user" : argc > 3 ? argv[3] : "dev");
 	logf_("flags: usb=%d shell=%d tty=%d crash=%d powercb=%d psplink_kprintf=%d psplink_excpatch=%d psplink_umd=%d",
 	      g_cfg.usb, g_cfg.shell, g_cfg.tty, g_cfg.crash, g_cfg.powercb, g_cfg.psplink_kprintf, g_cfg.psplink_excpatch, g_cfg.psplink_umd);
 	if (g_cfg.usb) {
