@@ -197,7 +197,9 @@ static struct xstat st_last, st;
 static unsigned char *bufs[8];
 /* file data is gathered into one aligned buffer and written in WBUF pieces: the memory stick driver is ~3x
  * slower on unaligned / split writes (40 KB files: 200 ms vs 70 ms per file, HW 2026-12-03) */
-#define WBUF (128 * 1024)
+#define WBUF_MAX (128 * 1024)
+#define GAME_USER_MAX (96 * 1024)   /* xfer buffers a game's user partition may lend (see alloc_bufs) */
+static int WBUF = WBUF_MAX;
 static unsigned char *wbuf;
 static int wfill;
 static void wflush(void);
@@ -225,18 +227,31 @@ static int alloc_bufs(void) {
 	if (want_n < 2) want_n = 2;
 	if (want_n > 6) want_n = 6;   /* queue rings hold 8: all buffers + the end marker */
 	int launcher = in_launcher();
-	/* in the launcher: user memory first; in a game: kernel memory first, smaller */
+	/* in the launcher: user memory first. In a game: kernel memory only, smaller pieces; the game's user partition
+	 * lends at most GAME_USER_MAX in all (2 x 32 KB + a 32 KB write buffer). HW 2026-12-04: the PC app's idle session
+	 * held 3 x 256 KB + 128 KB = 897 KB of the GAME's user memory for the whole run (the kernel partition had no
+	 * room), which left STP with ~2.3 MB free, and the Memory Stick driver corrupts the card near 1 MB. */
 	int parts[2] = { launcher ? 2 : 1, launcher ? 1 : 2 };
 	for (int c = want_chunk; c >= 32 * 1024; c /= 2) {
 		for (int pi = 0; pi < 2; pi++) {
-			unsigned char *m = alloc_aligned(parts[pi], (c + 64) * want_n, 0);
+			int n = want_n, wb = WBUF_MAX;
+			if (!launcher && parts[pi] == 2) {
+				if (c > 32 * 1024) continue;
+				n = 2; wb = 32 * 1024;
+				if ((c + 64) * n + wb > GAME_USER_MAX + 256) continue;
+			}
+			unsigned char *m = alloc_aligned(parts[pi], (c + 64) * n, 0);
 			if (!m) continue;
-			chunk = c; nbufs = want_n;
+			chunk = c; nbufs = n;
 			for (int i = 0; i < nbufs; i++) bufs[i] = m + i * (c + 64);   /* +64: cache-line slack */
-			/* the write gather buffer: its own block, so it does not shrink the receive buffers */
+			/* the write gather buffer: its own block, so it does not shrink the receive buffers; in a game never
+			 * the full size from user memory */
+			WBUF = wb;
 			wbuf = alloc_aligned(parts[pi], WBUF, 1);
-			if (!wbuf) wbuf = alloc_aligned(parts[1 - pi], WBUF, 1);
+			if (!wbuf && (launcher || parts[1 - pi] == 1)) wbuf = alloc_aligned(parts[1 - pi], WBUF, 1);
+			if (!wbuf && !launcher) { WBUF = 32 * 1024; wbuf = alloc_aligned(2, WBUF, 1); }
 			if (!wbuf) { free_bufs(); continue; }
+			if (!launcher) logf_("xfer: buffers %dK x %d (partition %d) + write %dK", c / 1024, n, parts[pi], WBUF / 1024);
 			return 0;
 		}
 		if (!launcher && c <= 128 * 1024 && want_n > 2) want_n = 2;

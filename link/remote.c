@@ -21,6 +21,7 @@
 #include <pspkernel.h>
 #include <pspsdk.h>
 #include <psploadcore.h>
+#include <psppower.h>
 #include <string.h>
 #include <stdlib.h>
 #include "link.h"
@@ -96,6 +97,9 @@ static int q_len(void) { return (q_tail - q_head + QMAX) % QMAX; }
 
 static void apply(void) {
 	unsigned b = held | cur;
+	/* the emulation slot does not count as user activity: without a tick the PSP blanked the display (and could
+	 * auto-sleep) in the middle of an injected run (HW 2026-12-04, STP with Cross every 1 s) */
+	if (b || ana_on) scePowerTick(0);
 	if (btn_emu) btn_emu(SLOT, b & USER_BUTTONS, b, b ? BACKSTOP : 0);
 	if (ana_emu) ana_emu(SLOT, ana_on ? ana_x : 128, ana_on ? ana_y : 128, ana_on ? BACKSTOP : 0);
 }
