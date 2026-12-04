@@ -111,5 +111,5 @@ link's argv as `status=0x<addr>` (user RAM 0x08800000+, or kernel RAM for the me
 path, file size / bytes written; per write: batch bytes written. State: ACTIVE from BATCH (or the first PUT of a
 PC app that sends none), DONE after the last file or at session end, ERROR on a failed PUT or a file cut off
 (XE_ABORT). The launcher draws the window from it every frame (seqlock: odd seq = being written).
-In the launcher the writer thread runs at priority 0x30, below the launcher's UI thread (0x20): at 0x18 the copy,
+In the launcher the writer thread runs at priority 0x21, just below the launcher's UI thread (0x20): at 0x18 the copy,
 CRC and Memory Stick work took every spare cycle and the screen froze for the whole transfer. In a game: 0x18.

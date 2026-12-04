@@ -717,10 +717,10 @@ static void session(void) {
 	sem_full = sceKernelCreateSema("PURPXferFull", 0, 0, 8, NULL);
 	q_head = q_tail = f_head = f_tail = 0;
 	for (int i = 0; i < nbufs; i++) { f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8; }
-	/* in the launcher the writer runs BELOW its UI thread (0x20): at 0x18 the copy + CRC + Memory Stick work took
+	/* in the launcher the writer runs just BELOW its UI thread (0x20), at 0x21: at 0x18 the copy + CRC + Memory Stick work took
 	 * every spare cycle and the launcher's screen froze for the whole transfer; it still gets each frame's idle
 	 * time (the launcher waits for the vblank). In a game it keeps 0x18 (the game's threads may never idle). */
-	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, in_launcher() ? 0x30 : 0x18, 0x8000, 0, NULL);
+	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, in_launcher() ? 0x21 : 0x18, 0x8000, 0, NULL);
 	writer_th = wt;
 	sceKernelStartThread(wt, 0, NULL);
 	int end = 0;
