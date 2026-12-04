@@ -28,7 +28,7 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 
 | PC -> PSP | payload | reply |
 |---|---|---|
-| 1 HELLO | u32 version | R_HELLO `{u32 version(2), chunk, nbufs, flags(1=in launcher), u64 card free, u64 card total, u32 cluster}` + busy path (v1: no space fields) |
+| 1 HELLO | u32 version | R_HELLO `{u32 version(3), chunk, nbufs, flags(1=in launcher), u64 card free, u64 card total, u32 cluster}` + busy path (v1: no space fields) |
 | 2 PUT | `u64 size, u64 offset, u32 crc32, u32 mtime` + path; then exactly size-offset raw bytes | R_RESULT |
 | 3 DELETE | path (flags 1 = recursive tree; refused for `ms0:/X`, `ms0:/PSP/X` and PSPURP's own folders) | R_RESULT (bytes = files removed) |
 | 4 MKDIR | path (mkdir -p) | R_RESULT |
@@ -101,3 +101,15 @@ registry when it starts.
 Small files are bound by the memory stick's FAT work (open ~22 ms, close ~25 ms, rename ~40 ms, chstat ~18 ms per
 file on this card), not USB. Unaligned or split writes cost ~3x (fixed: 128 KB aligned gather buffer).
 USB receive requests > 64 KB stalled the link: keep `xfer_req=64`.
+
+## Batch totals (version 3) and the PSP's progress window
+
+`15 BATCH` payload `{u32 files, u64 bytes}` + label (UTF-8, e.g. the game title): sent by the PC before a batch of
+PUTs (only to a link whose HELLO version is 3 or more; older links end the session on an unknown message). Answer:
+R_RESULT. The link fills a `struct xfer_status` (link/xfer_status.h) the launcher owns: its address comes in the
+link's argv as `status=0x<addr>` (user RAM 0x08800000+, or kernel RAM for the menu plugin). Per PUT: file number,
+path, file size / bytes written; per write: batch bytes written. State: ACTIVE from BATCH (or the first PUT of a
+PC app that sends none), DONE after the last file or at session end, ERROR on a failed PUT or a file cut off
+(XE_ABORT). The launcher draws the window from it every frame (seqlock: odd seq = being written).
+In the launcher the writer thread runs at priority 0x30, below the launcher's UI thread (0x20): at 0x18 the copy,
+CRC and Memory Stick work took every spare cycle and the screen froze for the whole transfer. In a game: 0x18.

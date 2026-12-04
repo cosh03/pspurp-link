@@ -402,7 +402,14 @@ static int main_thread(SceSize args, void *argp) {
 		SceUID th = sceKernelCreateThread("PURPLinkPower", power_thread, 0x11, 0x2000, 0, NULL);
 		if (th >= 0) sceKernelStartThread(th, 0, NULL);
 	} else logf_("power: no callback (powercb=0): nobody in the link stops USB at suspend");
-	for (int i = 3; i < argc; i++) if (!strncmp(argv[i], "busy=", 5)) xfer_set_busy(argv[i] + 5);   /* the running game's folder */
+	for (int i = 3; i < argc; i++) {
+		if (!strncmp(argv[i], "busy=", 5)) xfer_set_busy(argv[i] + 5);   /* the running game's folder */
+		if (!strncmp(argv[i], "status=0x", 9)) {   /* the launcher's progress struct (xfer_status.h) */
+			unsigned a = 0;
+			for (const char *c = argv[i] + 9; *c; c++) a = a * 16 + (unsigned)(*c <= '9' ? *c - '0' : (*c | 32) - 'a' + 10);
+			xfer_set_status(a);
+		}
+	}
 	if (g_cfg.usb && g_xfer) xfer_start();   /* batch transfer engine (tunnel), also in user mode */
 	log_flush();
 	if (g_cfg.shell && g_cfg.usb) shell_start();   /* never returns */

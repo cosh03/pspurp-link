@@ -46,6 +46,7 @@ int  link_quiet(void);   /* main.c: suspended / just resumed: no USB or file wri
 void xfer_start(void);
 void xfer_stop(void);   /* threads terminated, objects deleted: before LoadExec / module_stop */
 void xfer_set_busy(const char *path);
+void xfer_set_status(unsigned addr);   /* argv "status=0x<addr>": the launcher's struct xfer_status */
 void xfer_status(void (*out)(const char *line));
 int  pspurpLinkSetBusyPath(const char *path);
 

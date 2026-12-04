@@ -13,6 +13,7 @@
 #include "link.h"
 #include "usbhostfs.h"
 #include "usbasync.h"
+#include "xfer_status.h"
 
 int tun_recv(void *buf, int maxlen, int timeout_ms, unsigned *gen);
 int tun_send(const void *data, int len, unsigned gen);
@@ -21,9 +22,9 @@ int usbAsyncReadWithTimeout(unsigned int chan, unsigned char *data, int len, int
 void usbAsyncFlush(unsigned int chan);
 
 #define XF_MAGIC   0x31465850u   /* "PXF1" */
-#define XF_VERSION 2   /* 2: HELLO carries card space; STATFS; PF_KEEP */
+#define XF_VERSION 3   /* 2: HELLO carries card space; STATFS; PF_KEEP. 3: BATCH (totals for the PSP's progress window) */
 
-enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK, T_STATFS };
+enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK, T_STATFS, T_BATCH };
 enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 /* PUT flags */
 #define PF_CRC      0x01   /* crc field is valid: verify */
@@ -64,6 +65,29 @@ int pspurpLinkSetBusyPath(const char *p) {   /* exported; "" clears */
 	return 0;
 }
 void xfer_set_busy(const char *p) { strncpy(g_busy, p, sizeof g_busy - 1); }
+
+/* ---- progress for the PSP's screen (xfer_status.h): the launcher's struct, address from argv "status=" ---- */
+static struct xfer_status *xs;
+void xfer_set_status(unsigned addr) {
+	/* user RAM (the launcher) or kernel RAM (the menu plugin) only; anything else is ignored */
+	unsigned a = addr & 0x3FFFFFFF;
+	if ((addr & 3) || a < 0x08000000 || a + sizeof *xs > 0x0A000000) return;
+	xs = (struct xfer_status *)addr;
+	memset(xs, 0, sizeof *xs);
+	xs->magic = XS_MAGIC;
+}
+static void xs_begin(void) { if (xs) xs->seq++; }
+static void xs_end(void) { if (xs) { xs->t_update = now_ms(); xs->seq++; } }
+static void xs_new_batch(unsigned files, unsigned long long bytes, const char *label, int ln) {
+	if (!xs) return;
+	xs_begin();
+	xs->batch++; xs->state = XS_ACTIVE; xs->files = files; xs->file_no = 0; xs->bytes = bytes; xs->done = 0;
+	xs->fsize = xs->fdone = 0; xs->err = 0; xs->path[0] = 0; xs->t_start = now_ms();
+	if (ln > (int)sizeof xs->label - 1) ln = sizeof xs->label - 1;
+	if (ln < 0) ln = 0;
+	memcpy(xs->label, label, ln); xs->label[ln] = 0;
+	xs_end();
+}
 static int in_launcher(void) { return sceKernelFindModuleByName("PSPURPLauncher") != NULL; }
 
 /* ---- CRC32 (zlib polynomial), slice-by-4 ---- */
@@ -329,6 +353,12 @@ static void put_finish(void) {
 	}
 	if (!status && (put.flags & PF_SYNC)) sceIoSync("ms0:", 0);
 	if (!status) { st.files++; }
+	if (xs) {
+		xs_begin();
+		if (status) { xs->state = XS_ERROR; xs->err = status; }
+		else if (xs->files && xs->file_no >= xs->files) xs->state = XS_DONE;
+		xs_end();
+	}
 	o_result(put.seq, status, put.crc, put.done, now_ms() - put.t0, put.path);
 	put.active = 0;
 }
@@ -344,6 +374,13 @@ static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int
 	int pn = n - 24; if (pn > (int)sizeof put.path - 1) pn = sizeof put.path - 1;
 	memcpy(put.path, pl + 24, pn); put.path[pn] = 0;
 	fmt(put.part, sizeof put.part, "%s.part", put.path);
+	if (xs) {
+		if (xs->state != XS_ACTIVE) xs_new_batch(0, 0, "", 0);   /* an old PC app: no BATCH, counts as it goes */
+		xs_begin();
+		xs->file_no++; xs->fsize = size; xs->fdone = off <= size ? off : 0;
+		strncpy(xs->path, put.path, sizeof xs->path - 1); xs->path[sizeof xs->path - 1] = 0;
+		xs_end();
+	}
 	put.size = size; put.left = off <= size ? size - off : 0; put.active = 1;
 	if (off > size) { put.err = XE_PROTO; goto check_end; }
 	if (!path_ok(put.path)) { put.err = XE_PATH; goto check_end; }
@@ -377,7 +414,10 @@ static void wflush(void) {
 		int w = sceIoWrite(put.fd, wbuf, wfill);
 		st.t_write += now_ms() - t;
 		if (w != wfill) put.err = w < 0 ? w : (int)XE_SIZE;
-		else { put.done += wfill; st.bytes += wfill; }
+		else {
+			put.done += wfill; st.bytes += wfill;
+			if (xs) { xs_begin(); xs->fdone += wfill; xs->done += wfill; xs_end(); }
+		}
 	}
 	wfill = 0;
 }
@@ -532,6 +572,13 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		o_flush();
 		break; }
 	case T_PUT: put_begin(h->seq, h->flags, pl, n); break;
+	case T_BATCH: {   /* payload: u32 files, u64 bytes, label (UTF-8, shown on the PSP) */
+		unsigned files = 0; unsigned long long bytes = 0;
+		if (n >= 12) { memcpy(&files, pl, 4); memcpy(&bytes, pl + 4, 8); }
+		xs_new_batch(files, bytes, (const char *)pl + 12, n - 12);
+		if (!files) { xs_begin(); if (xs) xs->state = XS_DONE; xs_end(); }   /* an empty batch */
+		o_result(h->seq, n >= 12 ? 0 : XE_PROTO, 0, 0, 0, NULL);
+		break; }
 	case T_DELETE: {
 		str_arg(p, sizeof p, pl, n);
 		int r, cnt = 0;
@@ -670,7 +717,10 @@ static void session(void) {
 	sem_full = sceKernelCreateSema("PURPXferFull", 0, 0, 8, NULL);
 	q_head = q_tail = f_head = f_tail = 0;
 	for (int i = 0; i < nbufs; i++) { f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8; }
-	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, 0x18, 0x8000, 0, NULL);
+	/* in the launcher the writer runs BELOW its UI thread (0x20): at 0x18 the copy + CRC + Memory Stick work took
+	 * every spare cycle and the launcher's screen froze for the whole transfer; it still gets each frame's idle
+	 * time (the launcher waits for the vblank). In a game it keeps 0x18 (the game's threads may never idle). */
+	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, in_launcher() ? 0x30 : 0x18, 0x8000, 0, NULL);
 	writer_th = wt;
 	sceKernelStartThread(wt, 0, NULL);
 	int end = 0;
@@ -709,6 +759,12 @@ static void session(void) {
 	sceKernelDeleteSema(sem_free); sceKernelDeleteSema(sem_full);
 	sem_free = sem_full = -1;
 	free_bufs();
+	if (xs && xs->state == XS_ACTIVE) {   /* the session ended: a file cut off = an error, else done */
+		xs_begin();
+		if (xs->file_no && xs->fdone < xs->fsize) { xs->state = XS_ERROR; xs->err = XE_ABORT; }
+		else xs->state = XS_DONE;
+		xs_end();
+	}
 	st.ms = now_ms() - t0; st.sessions = st_last.sessions + 1;
 	st_last = st;
 	{
