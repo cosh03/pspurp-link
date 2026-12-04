@@ -6,6 +6,7 @@
  *   [EXC]     sceKernelRegisterDefaultExceptionHandler (exc.c)
  *   [KPATCH]  writes into another module's code/data (only the psplink_* bisect flags, all off by default)
  *   [LOADEXEC] sceKernelLoadExecVSHMs2 (shell reset / exit / exec)
+ *   [CTRL]    sceCtrl's emulation slot 0 + scePowerRequestSuspend, on shell commands only (remote.c)
  * Nothing else: no syscall hooks, no sceKernelExitGame hook, no debugger hardware, no profiler, no
  * Kprintf/putchar changes (unless psplink_kprintf=1). */
 #include <pspkernel.h>
@@ -222,6 +223,7 @@ static int power_cb(int unknown, int flags, void *arg) {
 			fmt(l, sizeof l, "power: callback flags %08X (suspend side, events %d): stopping usb (state %03X)", flags, pw_events, sceUsbGetState());
 			logf_("%s", l);   /* -> PC while pw_quiet is 0 */
 			log_flush();
+			remote_abort();   /* injected input off before the sleep */
 			pw_quiet = 1;   /* no log file / USB writes from now on */
 			pw_switch_t = now_ms() | 1;
 			pw_down = 1;
@@ -464,6 +466,7 @@ int module_start(SceSize args, void *argp) {
 int module_stop(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	if (g_xfer) xfer_stop();
+	remote_stop();
 	if (pw_slot >= 0) scePowerUnregisterCallback(pw_slot);   /* [POWER] */
 	if (g_cfg.usb) { link_usb_down(0, 0); link_usb_unregister(); }   /* [USB] */
 	if (g_cfg.crash) exc_release();   /* [EXC] */

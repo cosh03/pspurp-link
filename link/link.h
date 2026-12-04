@@ -59,6 +59,13 @@ int  pspurpLinkSetBusyPath(const char *path);
 int link_clock_get(unsigned long long *unix_s, int *tz_min, int *dst);
 int link_clock_set(unsigned long long unix_s, int tz_min, int dst, int manual);
 
+/* remote.c: remote input (sceCtrl emulation slot 0) + remote sleep */
+int  remote_cmd(int argc, char **argv, void (*say)(const char *));
+int  remote_suspend(int secs, void (*say)(const char *));
+void remote_abort(void);         /* stop the queue, release everything (safe in the power callback) */
+void remote_release_all(void);
+void remote_stop(void);          /* module_stop: release, input thread gone */
+
 /* exc.c */
 void exc_init(void);
 void exc_print(void (*out)(const char *line));

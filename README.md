@@ -35,6 +35,16 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="01c9", MODE="0666", 
 
 PSPURP 0.5 uses the link on Linux only; Windows keeps syncing through USB drive mode until a Windows relay ships.
 
+## Remote input and sleep (developer mode shell)
+
+For automated tests: `press <buttons> [hold_ms] [count] [period_ms]`, `analog <x> <y> [ms]`, `hold <buttons|none>`,
+`release`, `wait <ms>`, `play <tokens>`, `input [stop]`, `suspend [secs]` (link/remote.c). Input goes through the
+controller driver's own emulation slot (sceCtrlSetButtonEmulation / sceCtrlSetAnalogEmulation, found by their
+6.60 NIDs), so every game, the latches, kernel readers and the HOME button path see it; no code patches, no memory
+in the game's partition, no Memory Stick I/O. `suspend` = scePowerRequestSuspend (the POWER switch); the PC can't
+wake the PSP (USB is off while it sleeps); `suspend <secs>` additionally sets the SYSCON alarm (experimental
+auto-wake). PC side: `psplink-host/pspress.sh "cross*20@1s, start, circle"`.
+
 ## Build
 
 Needs the [pspdev](https://github.com/pspdev/pspdev) toolchain (`PSPDEV`, default `/usr/local/pspdev`) and, for

@@ -327,6 +327,8 @@ static int c_clock(int argc, char **argv) {
 	return OK;
 }
 static int c_xfer(int argc, char **argv) { (void)argc; (void)argv; xfer_status(out_line); return OK; }
+static int c_input(int argc, char **argv) { return remote_cmd(argc, argv, out_line) < 0 ? ERR : OK; }
+static int c_suspend(int argc, char **argv) { return remote_suspend(argc > 1 ? (int)num(argv[1]) : 0, out_line) < 0 ? ERR : OK; }
 static int c_help(int argc, char **argv);
 
 static const struct { const char *name, *syn; int min; int (*f)(int, char **); const char *help; } cmds[] = {
@@ -350,6 +352,14 @@ static const struct { const char *name, *syn; int min; int (*f)(int, char **); c
 	{"scrshot", "ss", 1, c_scrshot, "host0:/x.bmp [pri] [force]  screenshot (BMP; refused during movies unless force)"},
 	{"clock", NULL, 0, c_clock, "[set <unix|-> [tz_min|-] [dst|-] [manual]]  PSP clock (UTC) + XMB time zone"},
 	{"xfer", NULL, 0, c_xfer, "batch transfer engine: last session stats"},
+	{"press", NULL, 1, c_input, "buttons [hold_ms=100] [count=1] [period_ms]  inject a press (cross+r, home, 0x4000); queued"},
+	{"analog", NULL, 2, c_input, "x y [ms=300]  analog stick 0-255 (128 = centre); ms 0 = keep until release"},
+	{"hold", NULL, 1, c_input, "buttons|none  keep buttons down under the following steps"},
+	{"release", NULL, 0, c_input, "release held buttons + stick"},
+	{"wait", NULL, 1, c_input, "ms  pause the input queue"},
+	{"play", NULL, 1, c_input, "token...  p<hex>/<hold>/<n>/<period> w<ms> a<x>/<y>/<ms> h<hex> r  (pspress.sh)"},
+	{"input", NULL, 0, c_input, "[stop]  input queue state / stop + release everything"},
+	{"suspend", "sleep", 0, c_suspend, "[secs]  sleep like the POWER switch (wake = POWER switch; secs = EXPERIMENTAL syscon alarm)"},
 	{"help", "?", 0, c_help, ""},
 };
 #define NCMD (int)(sizeof cmds / sizeof cmds[0])
