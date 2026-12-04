@@ -2032,6 +2032,12 @@ int handle_devctl(libusb_device_handle *dev, struct HostFsDevctlCmd *cmd, int cm
 static pthread_mutex_t g_tunmtx = PTHREAD_MUTEX_INITIALIZER;
 static int g_tunsrv = -1, g_tuncli = -1, g_tun_eof = 0;
 static uint32_t g_tungen = 0;
+/* the client generation the PSP has last been told about (a TUN_RECV / TUN_SEND answered while it was connected).
+   Only a client the PSP has seen can be in a PSP session, so only its replacement needs an end-of-stream. 2026-12-04:
+   the PC app gave up on HELLO after 4 s and reconnected; every reconnect set EOF for a client the PSP never polled,
+   the PSP's next session ate that EOF and went back to waiting (5 s) for a wake that was already used: no session
+   ever reached the waiting HELLO (20 bytes sat unread in the socket for hours). */
+static uint32_t g_tun_seen = 0xFFFFFFFF;
 
 static void tun_drop_client_locked(void)
 {
@@ -2064,7 +2070,7 @@ void *tun_thread(void *arg)
 		struct timeval tv = { 10, 0 };
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 		pthread_mutex_lock(&g_tunmtx);
-		if(g_tuncli >= 0) { tun_drop_client_locked(); g_tun_eof = 1; }
+		if(g_tuncli >= 0) { tun_drop_client_locked(); g_tun_eof = (g_tun_seen == g_tungen); }
 		g_tuncli = fd;
 		g_tungen++;
 		pthread_mutex_unlock(&g_tunmtx);
@@ -2135,6 +2141,7 @@ int handle_tun_recv(libusb_device_handle *dev, struct HostFsTunRecvCmd *cmd, int
 		}
 	}
 	resp.gen = LE32(g_tungen);
+	if(n >= 0) g_tun_seen = g_tungen;
 	pthread_mutex_unlock(&g_tunmtx);
 
 	resp.res = LE32(n);
@@ -3359,6 +3366,8 @@ void *async_thread(void *arg)
 int main(int argc, char **argv)
 {
 	int i;
+
+	setvbuf(stdout, NULL, _IOLBF, 0);   /* logs go to a file: keep stdout lines in order with stderr */
 
 	printf("USBHostFS (c) TyRaNiD 2k6\n");
 	printf("Built %s %s\n", __DATE__, __TIME__);
