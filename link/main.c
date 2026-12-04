@@ -81,29 +81,69 @@ int link_quiet(void) { return pw_quiet; }
 int g_xfer = 1;
 extern int g_tun_req_kb;                   /* xfer engine (link.ini xfer=0 turns it off) */
 static void log_path(char *p, int n, const char *name) { fmt(p, n, "%s%s", g_bootdir, name); }
+/* One writer at a time: the PSP's FAT driver is not safe for two handles on one file (HW 2026-12-04,
+ * ~/psp-easyrpg/fattest: 3 threads open/APPEND/close on one file lost 23% of the lines and leaked clusters; with
+ * a rename between them: ghost directory entries, a cross-linked directory, another file's cluster freed). The
+ * main, power, crash, xfer and shell threads all log, so the buffer AND the file go through logsema, with a
+ * timeout: a line that can't get it in 200 ms is dropped, a flush that can't get it in 1 s keeps the buffer for
+ * the next one; nothing is ever written unlocked. link.log is capped (LOG_MAX): over it, link.log.old. */
+#define LOG_MAX (256 * 1024)
+static int log_size = -1;   /* link.log as written (-1: not looked up yet); under logsema */
+static int log_lock(unsigned ms) {
+	if (logsema < 0) return 1;
+	SceUInt to = ms * 1000;
+	return sceKernelWaitSema(logsema, 1, &to) >= 0;
+}
+static void log_unlock(void) { if (logsema >= 0) sceKernelSignalSema(logsema, 1); }
+static void log_rotate_locked(int limit) {   /* caller holds logsema (or runs before any other thread) */
+	char p[160], o[160];
+	SceIoStat st;
+	log_path(p, sizeof p, "link.log");
+	log_path(o, sizeof o, "link.log.old");
+	if (sceIoGetstat(p, &st) < 0) { log_size = 0; return; }
+	log_size = (int)st.st_size;
+	if (log_size <= limit) return;
+	sceIoRemove(o);
+	if (sceIoRename(p, o) < 0) sceIoRemove(p);
+	log_size = 0;
+}
 void log_flush(void) {
 	if (pw_quiet || !loglen) return;
-	if (logsema >= 0) sceKernelWaitSema(logsema, 1, 0);
+	if (!log_lock(1000)) return;
+	if (pw_quiet || !loglen) { log_unlock(); return; }
 	char p[160];
+	if (log_size < 0 || log_size + loglen > LOG_MAX) log_rotate_locked(LOG_MAX - loglen);
 	log_path(p, sizeof p, "link.log");
 	SceUID fd = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
-	if (fd >= 0) { sceIoWrite(fd, logbuf, loglen); sceIoClose(fd); }
+	if (fd >= 0) { if (sceIoWrite(fd, logbuf, loglen) > 0) log_size += loglen; sceIoClose(fd); }
 	loglen = 0;
-	if (logsema >= 0) sceKernelSignalSema(logsema, 1);
+	log_unlock();
 }
 void logf_(const char *f, ...) {
 	char line[300];
 	int n = fmt(line, sizeof line, "[%u.%03u] ", now_ms() / 1000, now_ms() % 1000);
 	va_list ap; va_start(ap, f); n += vfmt(line + n, sizeof line - n - 1, f, ap); va_end(ap);
 	line[n++] = '\n'; line[n] = 0;
-	if (logsema >= 0) sceKernelWaitSema(logsema, 1, 0);
-	if (loglen + n < (int)sizeof logbuf) { memcpy(logbuf + loglen, line, n); loglen += n; }
-	if (logsema >= 0) sceKernelSignalSema(logsema, 1);
+	if (log_lock(200)) {
+		if (loglen + n < (int)sizeof logbuf) { memcpy(logbuf + loglen, line, n); loglen += n; }
+		log_unlock();
+	}
 	if (!pw_quiet && g_cfg.usb && usb_connected()) {
 		usbAsyncWrite(ASYNC_STDOUT, "[link] ", 7);
 		usbAsyncWrite(ASYNC_STDOUT, line + 0, n);
 	}
 }
+
+/* Memory Stick writes inside the link (xfer writer, shell file commands): one at a time, so two of them can
+ * never have the same file open for writing, and a cut-off PUT is never closed / removed while the writer is
+ * still inside a write (see link.h). */
+static SceUID iosema = -1;
+int link_io_lock(unsigned ms) {
+	if (iosema < 0) return 1;
+	SceUInt to = ms * 1000;
+	return sceKernelWaitSema(iosema, 1, ms ? &to : NULL) >= 0;
+}
+void link_io_unlock(void) { if (iosema >= 0) sceKernelSignalSema(iosema, 1); }
 
 /* ---- config: <bootdir>/link.ini, "key=0|1" lines ---- */
 static void cfg_load(void) {
@@ -369,13 +409,8 @@ static int main_thread(SceSize args, void *argp) {
 	if (argc > 1 && argv[1][0]) strncpy(g_cwd, argv[1], sizeof g_cwd - 1);
 	g_pspurp = argc > 2 && !strcmp(argv[2], "pspurp");
 	logsema = sceKernelCreateSema("PURPLinkLog", 0, 1, 1, NULL);
-	{   /* link.log over 64 KB -> link.log.old */
-		char p[160], o[160];
-		SceIoStat st;
-		log_path(p, sizeof p, "link.log");
-		log_path(o, sizeof o, "link.log.old");
-		if (sceIoGetstat(p, &st) >= 0 && st.st_size > 65536) { sceIoRemove(o); sceIoRename(p, o); }
-	}
+	iosema = sceKernelCreateSema("PURPLinkIO", 0, 1, 1, NULL);
+	log_rotate_locked(65536);   /* link.log over 64 KB -> link.log.old (no other thread yet) */
 	cfg_load();
 	/* argv[3]: "user" = the everyday link the launcher / menu load for everyone while the cable is in: host0: +
 	 * its own power callback; shell, tty and crash capture only when link.ini says user_<flag>=1, the PSPLink

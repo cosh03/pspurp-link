@@ -688,6 +688,7 @@ static void parse(unsigned char *d, int n) {
 	}
 }
 
+static volatile int w_io;   /* the writer holds the link's IO lock */
 static int writer_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	for (;;) {
@@ -699,11 +700,15 @@ static int writer_thread(SceSize args, void *argp) {
 		if (r < 0) break;
 		int i = q_idx[q_head], n = q_len[q_head]; q_head = (q_head + 1) % 8;
 		if (i < 0) break;   /* end of stream */
-		if (!g_stop) parse(bufs[i], n);
+		/* every Memory Stick write of the session (PUT open / write / close / rename, DELETE, RENAME, CLEAN,
+		 * MKDIR) happens inside parse: under the link's IO lock (shell file commands take it too; xfer_stop takes
+		 * it before it cuts this thread off, so a write is never killed half way and the .part is never closed or
+		 * removed while a write to it is still running) */
+		if (!g_stop) { link_io_lock(0); w_io = 1; parse(bufs[i], n); w_io = 0; link_io_unlock(); }
 		f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8;
 		sceKernelSignalSema(sem_free, 1);
 	}
-	if (put.active) put_abort();
+	if (put.active) { link_io_lock(0); w_io = 1; put_abort(); w_io = 0; link_io_unlock(); }
 	o_flush();
 	return 0;
 }
@@ -817,9 +822,17 @@ void xfer_start(void) {
 /* before LoadExec / module stop: no xfer thread may survive (blocked in a USB wait or looping) */
 void xfer_stop(void) {
 	g_quit = 1; g_stop = 1;
+	/* the writer finishes the write it is in (<= one 128 KB piece; g_stop makes it skip the rest) and lets go of
+	 * the IO lock; only then is it cut off and its file closed / removed. Not in 2 s (a stuck card): cut off
+	 * anyway, but the file is left alone (no close / remove next to a write still in the driver); the next
+	 * session's CLEAN removes a stale .part. */
+	int locked = link_io_lock(2000);
 	if (writer_th >= 0) { sceKernelTerminateDeleteThread(writer_th); writer_th = -1; }
 	if (xfer_th >= 0) { sceKernelTerminateDeleteThread(xfer_th); xfer_th = -1; }
-	put_abort();   /* closed, and deleted unless PF_KEEP */
+	if (locked) put_abort();   /* closed, and deleted unless PF_KEEP */
+	else { logf_("xfer: stop: writer still busy after 2 s: cut off, %s left as it is", put.active ? put_tmp() : "nothing"); put.active = 0; put.fd = -1; }
+	if (locked || w_io) link_io_unlock();   /* ours, or the one the cut-off writer held */
+	w_io = 0;
 	if (sem_free >= 0) { sceKernelDeleteSema(sem_free); sem_free = -1; }
 	if (sem_full >= 0) { sceKernelDeleteSema(sem_full); sem_full = -1; }
 	usbAsyncUnregister(TUN_WAKE_CHAN);

@@ -29,6 +29,10 @@ int  fmt(char *buf, int n, const char *f, ...);
 int  vfmt(char *buf, int n, const char *f, va_list ap);
 void logf_(const char *f, ...);         /* link.log (+ PC stdout when linked); buffered while suspended */
 void log_flush(void);
+/* one Memory Stick writer at a time inside the link (xfer writer, shell cp/rm/mv/...): ms = 0 waits forever;
+ * returns 0 on a timeout (then write nothing) */
+int  link_io_lock(unsigned ms);
+void link_io_unlock(void);
 unsigned now_ms(void);
 int  link_usb_up(char *out, int n);     /* USB: bus start, hostfs start, activate PID 0x1C9 */
 int  link_usb_down(char *out, int n);   /* USB: deactivate, hostfs stop, bus stop */

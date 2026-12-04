@@ -359,6 +359,12 @@ static int c_help(int argc, char **argv) {
 	return OK;
 }
 
+/* the commands that write files (cp/mv/rm/... and the dumps): one Memory Stick writer at a time in the link */
+static int writes_card(int (*f)(int, char **)) {
+	return f == c_cp || f == c_cpr || f == c_rmr || f == c_rm || f == c_rmdir || f == c_mkdir || f == c_rename ||
+	       f == c_savemem || f == c_scrshot;
+}
+
 static int read_cmd(unsigned char *cli, char **argv, int max_cli, int max_arg) {
 	int pos = 0, argc = 0;
 	unsigned char *start = cli;
@@ -392,7 +398,10 @@ void shell_start(void) {
 		for (i = 0; i < NCMD; i++) if (!strcmp(argv[0], cmds[i].name) || (cmds[i].syn && !strcmp(argv[0], cmds[i].syn))) break;
 		if (i == NCMD) sh("Unknown command %s (pspurp-link: `help`)\n", argv[0]);
 		else if (argc - 1 < cmds[i].min) sh("%s: needs %d argument(s): %s\n", cmds[i].name, cmds[i].min, cmds[i].help);
-		else r = cmds[i].f(argc, argv);
+		else if (writes_card(cmds[i].f)) {   /* never next to an xfer write (see link_io_lock) */
+			if (!link_io_lock(5000)) sh("%s: the Memory Stick is busy (transfer running), try again\n", cmds[i].name);
+			else { r = cmds[i].f(argc, argv); link_io_unlock(); }
+		} else r = cmds[i].f(argc, argv);
 		frame(r == OK ? 0xFD : 0xFC, "0x%08X", 0);
 	}
 }
