@@ -2,13 +2,16 @@
 """Hardware test + benchmark of pspurp-link's transfer engine (needs the PSP on the cable with the new link,
 and the tunnel-capable usbhostfs_pc running). Hold the PSP lock (psp-lock acquire) around it.
 
-    tools/xfer-hwtest.py [all|big|small|resume|ops|pull] [--dir ms0:/xfertest/run] [--keep]
+    tools/xfer-hwtest.py [all|big|small|resume|ops|pull|stream] [--dir ms0:/xfertest/run] [--keep]
 
 big   : one 50 MB file           (before: 3.65 MB/s via cp host0:, 7.1 MB/s USB storage)
 small : 500 files, 20 MB total   (before: 353 KB/s via cpr host0:, 241 KB/s USB storage)
 resume: cancel a 30 MB push half-way -> only .part left -> push again resumes by offset, verified
 ops   : manifest (with hashes) of the small set == local CRCs, stat, rename, delete, clean
 pull  : 10 MB back to the PC
+stream: engine v4 streamed (journaled) batches vs the v3 per-file path: 500 x 40 KB and 1000 x 2 KB, new files and
+        replaced files (files/s each), a cancel half-way (no .part / half file / journal left, the re-push skips the
+        finished files), CRCs of everything on the card, the journal gone at the end
 Everything lands under --dir and is deleted at the end (unless --keep)."""
 from __future__ import annotations
 
@@ -45,6 +48,10 @@ def small_set() -> list:
     return files
 
 
+def tiny_set() -> list:
+    return [data(f"tiny/d{i // 100:02}/t{i:04}.dat", 2_000 + (i * 37) % 200, 10_000 + i) for i in range(1000)]
+
+
 def report(label: str, nbytes: int, secs: float, before: str) -> None:
     print(f"{label}: {nbytes / 1e6:.1f} MB in {secs:.2f} s = {nbytes / secs / 1e6:.2f} MB/s ({nbytes / secs / 1024:.0f} KB/s)"
           f"   [before: {before}]", flush=True)
@@ -58,7 +65,7 @@ def main() -> int:
     ap.add_argument("--readback", action="store_true")
     a = ap.parse_args()
     D = a.dir.rstrip("/")
-    what = {"big", "small", "resume", "ops", "pull"} if a.what == "all" else {a.what}
+    what = {"big", "small", "resume", "ops", "pull", "stream"} if a.what == "all" else {a.what}
     t = pt.PspTransfer.connect()
     print(f"hello: {t.hello}  ping {t.ping() * 1000:.1f} ms", flush=True)
     fails = 0
@@ -135,6 +142,9 @@ def main() -> int:
             h = t.stat([dest], hashes=True)[dest]
             print(f"  CRC on card {h.crc:08X} vs local {zlib.crc32(f.read_bytes()):08X}")
             fails += h.crc != zlib.crc32(f.read_bytes())
+        if "stream" in what:
+            fails += stream_test(t, D)
+            t = pt.PspTransfer.connect()
         if "pull" in what:
             f = data("pull10.bin", 10_000_000, 3)
             t.push_batch([pt.PushItem(f, f"{D}/pull10.bin")])
@@ -149,6 +159,74 @@ def main() -> int:
         t.close()
     print("FAILURES:", fails)
     return 1 if fails else 0
+
+
+def stream_test(t, D: str) -> int:
+    fails = 0
+    if (t.hello.version or 0) < pt.STREAM_VERSION:
+        print(f"  stream: the link on the PSP is version {t.hello.version}, streamed batches need {pt.STREAM_VERSION}")
+        return 1
+    jnl = "ms0:/PSP/PSPURP/xfer-journal.bin"
+    rates = {}
+    for label, files, sub in (("500 x 40 KB", small_set(), "small"), ("1000 x 2 KB", tiny_set(), "tiny")):
+        n = sum(f.stat().st_size for f in files)
+        for mode in ("v3", "v4"):
+            base = f"{D}/{mode}-{sub}"
+            t.delete_batch([base], recursive=True)
+            items = [pt.PushItem(f, f"{base}/{f.relative_to(WORK / sub).as_posix()}") for f in files]
+            for kind in ("new", "replaced"):
+                r = t.push_batch(items, compare="none", stream=mode == "v4")
+                t0 = time.monotonic(); t.sync(); secs = r.seconds + time.monotonic() - t0
+                fails += not r.ok
+                rates[(sub, mode, kind)] = len(files) / secs
+                print(f"  {label} {kind:8} {mode}: {len(files) / secs:6.1f} files/s, {n / secs / 1024:6.0f} KB/s, "
+                      f"{secs:6.2f} s, {len(r.errors)} errors {r.errors[:2]}", flush=True)
+        m = t.manifest(f"{D}/v4-{sub}", hashes=True)
+        bad = [f for f in files if (e := m.get(f.relative_to(WORK / sub).as_posix())) is None
+               or e.crc != zlib.crc32(f.read_bytes()) or e.size != f.stat().st_size]
+        print(f"  {label} v4: CRC/size mismatches on the card: {len(bad)}")
+        fails += len(bad) > 0
+    for sub in ("small", "tiny"):
+        for kind in ("new", "replaced"):
+            v3, v4 = rates[(sub, "v3", kind)], rates[(sub, "v4", kind)]
+            print(f"  speed-up {sub} {kind}: {v3:.1f} -> {v4:.1f} files/s (x{v4 / v3:.2f})")
+    # cancel half-way through a streamed batch, then push again
+    base = f"{D}/v4-cancel"
+    t.delete_batch([base], recursive=True)
+    files = tiny_set()
+    items = [pt.PushItem(f, f"{base}/{f.relative_to(WORK / 'tiny').as_posix()}") for f in files]
+    total = sum(f.stat().st_size for f in files)
+    ev = threading.Event()
+
+    def prog(done, _total, _fd, _ft, _cur):
+        if done > total // 2:
+            ev.set()
+    try:
+        t.push_batch(items, progress=prog, cancel=ev, compare="none")
+        print("  cancel: NOT cancelled?")
+        fails += 1
+    except Cancelled:
+        pass
+    time.sleep(1.5)
+    t = pt.PspTransfer.connect()
+    print(f"  after cancel: hello journal_pending={t.hello.journal_pending} (expected False: the engine cleaned up)")
+    m = t.manifest(base)
+    parts = [k for k in m if k.endswith(".part")]
+    by = {f.relative_to(WORK / "tiny").as_posix(): f for f in files}
+    half = [k for k, e in m.items() if not e.is_dir and k in by and e.size != by[k].stat().st_size]
+    have = sum(1 for k, e in m.items() if not e.is_dir and k in by)
+    print(f"  after cancel: {have} files on the card, {len(parts)} .part, {len(half)} wrong size")
+    fails += bool(parts or half)
+    r = t.push_batch(items)
+    skipped = sum(f.status == "skipped" for f in r.files)
+    print(f"  re-push: {skipped} skipped (the finished ones), {sum(f.status == 'ok' for f in r.files)} sent, "
+          f"{len(r.errors)} errors, {r.seconds:.2f} s")
+    fails += not r.ok or skipped != have
+    st = t.stat([jnl])
+    print(f"  journal after the batches: {'GONE (ok)' if st[jnl] is None else 'STILL THERE'}")
+    fails += st[jnl] is not None
+    t.close()
+    return fails
 
 
 if __name__ == "__main__":

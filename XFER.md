@@ -28,7 +28,7 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 
 | PC -> PSP | payload | reply |
 |---|---|---|
-| 1 HELLO | u32 version | R_HELLO `{u32 version(3), chunk, nbufs, flags(1=in launcher), u64 card free, u64 card total, u32 cluster}` + busy path (v1: no space fields) |
+| 1 HELLO | u32 version | R_HELLO `{u32 version(4), chunk, nbufs, flags(1=in launcher, 2=a batch journal waits for recovery), u64 card free, u64 card total, u32 cluster}` + busy path (v1: no space fields) |
 | 2 PUT | `u64 size, u64 offset, u32 crc32, u32 mtime` + path; then exactly size-offset raw bytes | R_RESULT |
 | 3 DELETE | path (flags 1 = recursive tree; refused for `ms0:/X`, `ms0:/PSP/X` and PSPURP's own folders) | R_RESULT (bytes = files removed) |
 | 4 MKDIR | path (mkdir -p) | R_RESULT |
@@ -41,6 +41,9 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 | 11 BYE | - (syncs, ends the session) | R_RESULT |
 | 12 PING | - | R_RESULT |
 | 14 STATFS | - | R_STATFS `{i32 status, u64 free, u64 total, u32 cluster}` (devctl 0x02425818 on ms0:) |
+| 16 SBEGIN (v4) | `{u32 files, u64 bytes, u32 list_len}` + label; then list_len raw bytes = the verify list (journal) | R_RESULT (0 = journal on the card, direct writes allowed) |
+| 17 SCOMMIT (v4) | - (the PC checked the verify list) | R_RESULT |
+| 18 RECOVER (v4) | - | R_RESULT (bytes = half-written files removed; XE_BUSY = journal kept, entries in the running game's folder) |
 | 13 CLOCK | empty = read; or `u64 unix(0 keep), i32 tz_min(-100000 keep), i32 dst(-1 keep)`, flags 1 = manual | R_CLOCK `{i32 status, u64 unix, i32 tz_min, i32 dst}` |
 
 R_RESULT `{i32 status, u32 crc, u64 bytes, u32 ms}` + path. R_ENTRY `{i32 status, u32 mode(1=dir), u64 size,
@@ -50,7 +53,8 @@ mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to t
 
 PUT flags: 1 verify CRC32 (zlib), 2 set mtime, 4 no `.part` (write the final name; for a staging folder the
 caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file, 32 `<path>` is known not to exist
-(skip removing it before the rename), 64 keep the partial file if the session ends mid-file (resume).
+(skip removing it before the rename), 64 keep the partial file if the session ends mid-file (resume), 128 (v4) DIRECT:
+with 32 + 2, no 64/4, inside a journaled batch: write the final name straight away (no `.part`, no rename).
 
 ## Safety rules (PSP side)
 
@@ -116,3 +120,34 @@ PC app that sends none), DONE after the last file or at session end, ERROR on a 
 (XE_ABORT). The launcher draws the window from it every frame (seqlock: odd seq = being written).
 In the launcher the writer thread runs at priority 0x21, just below the launcher's UI thread (0x20): at 0x18 the copy,
 CRC and Memory Stick work took every spare cycle and the screen froze for the whole transfer. In a game: 0x18.
+
+## Streamed (journaled) batches (version 4)
+
+The PUT stream was already one continuous, pipelined stream (no per-file round trip): small files are bound by the
+Memory Stick's FAT work per file, not by USB. Version 4 cuts that work for files that are NEW on the card and keeps
+every file safe:
+
+1. `SBEGIN` carries the batch totals (for the progress window, like BATCH) and the batch's verify list, which the
+   PSP writes to `ms0:/PSP/PSPURP/xfer-journal.bin` (+ sceIoSync) BEFORE the first file. Entry: `u64 size, u32 crc,
+   u32 mtime, u16 flags (1 DIRECT, 2 KEEP), u16 path length` + path. An old journal is settled first (below).
+2. The files follow back to back as PUTs. A new file (PC: missing in its folder's listing; PSP: `O_CREAT|O_EXCL`, no
+   `O_TRUNC`, end must be 0, else it goes the `.part` way as a normal replace) with an mtime is written to its final
+   name: open + write + close + chstat instead of open + write + close + rename + chstat (~65 vs ~105 ms per file on
+   the owner's card). Replaced files still go `.part` -> remove old -> rename. Any failure / cut-off removes the
+   direct file (it was new).
+3. The PC reads the touched folders' listings (all asked at once) and checks every written file's size: a missing or
+   wrong one is an error (sent again; a wrong direct file is deleted). Then `SCOMMIT` removes the journal.
+
+A direct file only counts as complete when its mtime is set (the last step). Session ends (cable out, cancel,
+sleep, new client, xfer_stop) still close + delete the cut-off file, so the journal stays consistent (the engine
+remembers that: the next SBEGIN just deletes the old journal). After a crash / power loss (module freshly loaded,
+journal on the card) HELLO sets flag 2; `RECOVER` (the PC sends it before planning) or the next `SBEGIN` walks the
+journal: a listed direct file whose size or mtime (+-2 s) is wrong is removed, a listed `<path>.part` is removed
+(unless KEEP), then the journal goes. Entries in the busy folder stay (journal kept, XE_BUSY; that batch then uses
+`.part` for everything). Finished files stay, so the PC's next push skips them (resume after the last complete file).
+Older PC apps never send 16-18 and never set 128: nothing changes for them. The PC library falls back to the
+version 3 path (BATCH + `.part` for all) for links below 4.
+
+Expected on the owner's PSP (per-operation costs above): new small files 105 -> 65 ms of FAT work each, e.g. 500 x 40 KB
+~8 -> ~12 files/s, 1000 x 2 KB ~9 -> ~15 files/s; replaced files unchanged; one journal write + one folder listing
+pass per batch (~0.1 s + ~0.6 ms per file). Not measured on hardware yet: `tools/xfer-hwtest.py stream`.

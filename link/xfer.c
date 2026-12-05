@@ -23,9 +23,11 @@ int usbAsyncReadWithTimeout(unsigned int chan, unsigned char *data, int len, int
 void usbAsyncFlush(unsigned int chan);
 
 #define XF_MAGIC   0x31465850u   /* "PXF1" */
-#define XF_VERSION 3   /* 2: HELLO carries card space; STATFS; PF_KEEP. 3: BATCH (totals for the PSP's progress window) */
+#define XF_VERSION 4   /* 2: HELLO carries card space; STATFS; PF_KEEP. 3: BATCH (totals for the PSP's progress window).
+                        * 4: streamed batches: SBEGIN (journal = verify list) + PF_DIRECT + SCOMMIT, RECOVER, HELLO flag 2 */
 
-enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK, T_STATFS, T_BATCH };
+enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK, T_STATFS, T_BATCH,
+       T_SBEGIN, T_SCOMMIT, T_RECOVER };
 enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 /* PUT flags */
 #define PF_CRC      0x01   /* crc field is valid: verify */
@@ -35,6 +37,16 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 #define PF_SYNC     0x10   /* sceIoSync after this file */
 #define PF_NEW      0x20   /* the PC knows <path> does not exist: skip removing it before the rename */
 #define PF_KEEP     0x40   /* keep a partial file when the session ends mid-file (resume); default: delete it */
+#define PF_DIRECT   0x80   /* v4, with PF_NEW + PF_MTIME, inside a journaled batch: write the final name (no .part, no rename) */
+/* the batch journal (v4): the PC's verify list, written before the batch's first file. Entries: u64 size, u32 crc,
+ * u32 mtime, u16 flags (JF_*), u16 path length, path. A file written straight to its final name only counts as
+ * complete once its mtime is set (the last step), so after a crash / power loss the next SBEGIN or RECOVER removes
+ * every listed direct file whose size or mtime is wrong (and every listed .part), then the journal. */
+#define JF_DIRECT   0x01
+#define JF_KEEP     0x02   /* the PC resumes this file: keep its .part */
+#define JNL_PATH    "ms0:/PSP/PSPURP/xfer-journal.bin"
+#define JNL_MAX     (4 * 1024 * 1024)
+#define JE_HDR      20
 /* DELETE / MANIFEST flags */
 #define DF_RECURSIVE 0x01
 #define MF_RECURSIVE 0x01
@@ -51,6 +63,7 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 #define XE_ABORT    0x8F580007   /* session ended mid-file (.part kept) */
 #define XE_ROOT     0x8F580008   /* recursive delete too close to the root */
 #define XE_XDIR     0x8F58000C   /* rename across folders (the FAT driver would rename in place) */
+#define XE_RANGE    0x8F580009
 
 struct xhdr { unsigned magic; unsigned short type, flags; unsigned seq, plen; } __attribute__((packed));
 
@@ -200,7 +213,7 @@ static void mkdirs(const char *path, int include_last) {
 }
 
 /* ---- statistics (shell `xfer`) ---- */
-struct xstat { int last_recv; unsigned sessions, files, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96]; };
+struct xstat { int last_recv; unsigned sessions, files, direct, recovered, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96]; };
 static struct xstat st_last, st;
 
 /* ---- session ---- */
@@ -334,8 +347,13 @@ static struct {
 	unsigned long long left, size, done;
 	unsigned crc, want_crc, mtime, seq, flags, t0;
 	int err;                 /* != 0: discard the rest of the data, report err */
+	int jnl;                 /* this "file" is the batch journal (SBEGIN's verify list) */
 	char path[240], part[248];
 } put;
+/* v4 journal state. g_jnl_active: this session wrote a journal, PF_DIRECT is allowed. g_jnl_clean: the journal on the
+ * card (if any) holds no half-written file: every file since this module loaded ended in put_finish or put_abort
+ * (0 at load = unknown, e.g. after a crash or power loss: the next SBEGIN / RECOVER checks it entry by entry) */
+static int g_jnl_active, g_jnl_clean;
 
 /* the file being written (.part, or the final name with PF_NOPART) */
 static const char *put_tmp(void) { return (put.flags & PF_NOPART) ? put.path : put.part; }
@@ -351,6 +369,16 @@ static void put_finish(void) {
 	unsigned t;
 	wflush();
 	int status = put.err;
+	if (put.jnl) {   /* the journal is on the card (synced) before the batch's first file: only then direct writes */
+		if (put.fd >= 0) { int r = sceIoClose(put.fd); put.fd = -1; if (r < 0 && !status) status = r; }
+		if (!status && put.done != put.size) status = XE_SIZE;
+		if (!status && put.size) { int r = sceIoSync("ms0:", 0); if (r < 0) status = r; }
+		if (status && status != (int)XE_BUSY) sceIoRemove(JNL_PATH);
+		g_jnl_active = !status && put.size;
+		o_result(put.seq, status, 0, put.done, now_ms() - put.t0, NULL);
+		put.active = 0;
+		return;
+	}
 	if (put.fd >= 0) { t = now_ms(); int r = sceIoClose(put.fd); st.t_close += now_ms() - t; put.fd = -1; if (r < 0 && !status) status = r; }
 	const char *tmp = (put.flags & PF_NOPART) ? put.path : put.part;
 	if (!status && put.done != put.size) status = XE_SIZE;
@@ -377,7 +405,7 @@ static void put_finish(void) {
 		st.t_meta += now_ms() - t;
 	}
 	if (!status && (put.flags & PF_SYNC)) sceIoSync("ms0:", 0);
-	if (!status) { st.files++; }
+	if (!status) { st.files++; if ((put.flags & PF_NOPART) && g_jnl_active) st.direct++; }
 	if (xs) {
 		xs_begin();
 		if (status) { xs->state = XS_ERROR; xs->err = status; }
@@ -423,10 +451,24 @@ static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int
 		sceIoLseek(put.fd, 0, PSP_SEEK_END);
 		put.done = off;
 	} else {
-		int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC;
-		put.fd = sceIoOpen(tmp, om, 0777);
-		if (put.fd < 0) { mkdirs(put.path, 0); put.fd = sceIoOpen(tmp, om, 0777); }
-		if (put.fd < 0) put.err = put.fd;
+		if ((flags & (PF_DIRECT | PF_NEW | PF_MTIME)) == (PF_DIRECT | PF_NEW | PF_MTIME) && !(flags & (PF_KEEP | PF_NOPART))
+		    && g_jnl_active && put.mtime) {
+			/* journaled new file: straight to its final name. Never over an existing file: EXCL, and (in case the FAT
+			 * driver ignores EXCL) no TRUNC + an end check: a file that is there after all goes the .part way */
+			int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL;
+			SceUID fd = sceIoOpen(put.path, om, 0777);
+			if (fd < 0 && fd != (SceUID)0x80010011) { mkdirs(put.path, 0); fd = sceIoOpen(put.path, om, 0777); }
+			if (fd >= 0 && sceIoLseek(fd, 0, PSP_SEEK_END) != 0) { sceIoClose(fd); fd = 0x80010011; }
+			if (fd >= 0) { put.fd = fd; put.flags |= PF_NOPART; }
+			else if (fd != (SceUID)0x80010011) put.err = fd;
+			else put.flags &= ~PF_NEW;   /* it IS there: the normal replace (old one removed before the rename) */
+		}
+		if (put.fd < 0 && !put.err) {
+			int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC;
+			put.fd = sceIoOpen(tmp, om, 0777);
+			if (put.fd < 0) { mkdirs(put.path, 0); put.fd = sceIoOpen(tmp, om, 0777); }
+			if (put.fd < 0) put.err = put.fd;
+		}
 	}
 	st.t_open += now_ms() - t;
 check_end:
@@ -441,7 +483,7 @@ static void wflush(void) {
 		if (w != wfill) put.err = w < 0 ? w : (int)XE_SIZE;
 		else {
 			put.done += wfill; st.bytes += wfill;
-			if (xs) { xs_begin(); xs->fdone += wfill; xs->done += wfill; xs_end(); }
+			if (xs && !put.jnl) { xs_begin(); xs->fdone += wfill; xs->done += wfill; xs_end(); }
 		}
 	}
 	wfill = 0;
@@ -508,6 +550,60 @@ static int clean_parts(const char *p, int *count, int depth) {
 	sceIoDclose(d);
 	return 0;
 }
+/* v4: make the journal's files safe after a crash / power loss mid-batch: a listed direct file whose size or mtime is
+ * wrong is half-written (mtime is set last) -> removed; a listed .part -> removed (unless JF_KEEP). Entries in the
+ * running game's folder are left alone and the journal stays for later (XE_BUSY); else the journal goes. A torn
+ * tail (cut off while the journal itself was being written: no direct file was written yet) ends the walk. */
+static int jnl_exists(void) { SceIoStat s; return sceIoGetstat(JNL_PATH, &s) >= 0; }
+static int jnl_recover(int *removed) {
+	*removed = 0;
+	SceUID fd = sceIoOpen(JNL_PATH, PSP_O_RDONLY, 0);
+	if (fd < 0) { g_jnl_clean = 1; return 0; }
+	int have = 0, kept = 0, r = 1;
+	while (r > 0) {
+		r = sceIoRead(fd, scratch + have, sizeof scratch - have);
+		if (r < 0) { kept = 1; break; }
+		have += r;
+		int pos = 0;
+		while (have - pos >= JE_HDR) {
+			unsigned long long size; unsigned mtime; unsigned short fl, pn;
+			const unsigned char *e = scratch + pos;
+			memcpy(&size, e, 8); memcpy(&mtime, e + 12, 4); memcpy(&fl, e + 16, 2); memcpy(&pn, e + 18, 2);
+			if (!pn || pn > 239) { r = 0; pos = have; break; }   /* garbage: stop */
+			if (have - pos < JE_HDR + pn) break;
+			char p[240]; memcpy(p, e + JE_HDR, pn); p[pn] = 0;
+			pos += JE_HDR + pn;
+			if (!path_ok(p)) continue;
+			if (busy(p)) { kept = 1; continue; }
+			if (fl & JF_DIRECT) {
+				SceIoStat s; memset(&s, 0, sizeof s);
+				if (sceIoGetstat(p, &s) >= 0 && !FIO_S_ISDIR(s.st_mode)) {
+					int d = (int)(dt_to_unix(&s.sce_st_mtime) - mtime);
+					if ((unsigned long long)s.st_size != size || d > 2 || d < -2) { if (sceIoRemove(p) >= 0) (*removed)++; }
+				}
+			} else if (!(fl & JF_KEEP)) {
+				char q[248]; fmt(q, sizeof q, "%s.part", p);
+				if (sceIoRemove(q) >= 0) (*removed)++;
+			}
+		}
+		memmove(scratch, scratch + pos, have - pos); have -= pos;
+	}
+	sceIoClose(fd);
+	st.recovered += *removed;
+	if (*removed) logf_("xfer: journal recovery removed %d half-written file(s)%s", *removed, kept ? ", kept the journal (busy folder)" : "");
+	if (kept) return XE_BUSY;
+	sceIoRemove(JNL_PATH);
+	g_jnl_clean = 1;
+	return 0;
+}
+/* an old journal before a new batch: just removed when this module saw every file end properly, else checked */
+static int jnl_settle(int *removed) {
+	*removed = 0;
+	if (g_jnl_active) return 0;   /* this session's own journal (SBEGIN rewrites it) */
+	if (g_jnl_clean) { sceIoRemove(JNL_PATH); return 0; }
+	return jnl_recover(removed);
+}
+
 /* relative names below the manifest root */
 static int manifest_dir(unsigned seq, const char *root, const char *rel, unsigned flags, int depth, int *count) {
 	char p[256];
@@ -569,8 +665,10 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 	case T_HELLO: {
 		unsigned long long fr = 0, tot = 0; unsigned cl = 0;
 		card_space(&fr, &tot, &cl);
+		int jpend = !g_jnl_clean && jnl_exists();   /* a journal from before this module loaded (crash?) waits */
+		if (!jpend) g_jnl_clean = 1;
 		struct { unsigned version, chunk, nbufs, flags; unsigned long long free_b, total_b; unsigned cluster; } __attribute__((packed)) r =
-			{ XF_VERSION, chunk, nbufs, in_launcher() ? 1u : 0u, fr, tot, cl };
+			{ XF_VERSION, chunk, nbufs, (in_launcher() ? 1u : 0u) | (jpend ? 2u : 0u), fr, tot, cl };
 		char g[PSPURP_HOME_MAX + 8];
 		const char *b = g_busy[0] ? g_busy : (in_launcher() ? "" : games_dir(g));
 		o_msg(R_HELLO, h->seq, &r, sizeof r, b, strlen(b));
@@ -604,6 +702,40 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		xs_new_batch(files, bytes, (const char *)pl + 12, n - 12);
 		if (!files) { xs_begin(); if (xs) xs->state = XS_DONE; xs_end(); }   /* an empty batch */
 		o_result(h->seq, n >= 12 ? 0 : XE_PROTO, 0, 0, 0, NULL);
+		break; }
+	case T_SBEGIN: {   /* v4: u32 files, u64 bytes, u32 list length, label; then the list (journal) as raw bytes */
+		unsigned files = 0, ll = 0; unsigned long long bytes = 0;
+		if (n < 16) { o_result(h->seq, XE_PROTO, 0, 0, 0, NULL); o_flush(); g_stop = 1; break; }
+		memcpy(&files, pl, 4); memcpy(&bytes, pl + 4, 8); memcpy(&ll, pl + 12, 4);
+		xs_new_batch(files, bytes, (const char *)pl + 16, n - 16);
+		if (!files) { xs_begin(); if (xs) xs->state = XS_DONE; xs_end(); }
+		int rm, r = jnl_settle(&rm);
+		g_jnl_active = 0;
+		memset(&put, 0, sizeof put);
+		wfill = 0;
+		put.fd = -1; put.seq = h->seq; put.flags = PF_NOPART; put.t0 = t0; put.jnl = 1; put.active = 1;
+		strcpy(put.path, JNL_PATH);
+		put.size = put.left = ll;
+		if (ll > JNL_MAX) put.err = XE_RANGE;
+		else if (r) put.err = r;   /* an old journal had to stay (busy folder): this batch goes the .part way */
+		else if (ll) {
+			int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC;
+			put.fd = sceIoOpen(JNL_PATH, om, 0777);
+			if (put.fd < 0) { mkdirs(JNL_PATH, 0); put.fd = sceIoOpen(JNL_PATH, om, 0777); }
+			if (put.fd < 0) put.err = put.fd;
+		}
+		if (!put.left) put_finish();
+		break; }
+	case T_SCOMMIT: {   /* v4: the PC checked the verify list: the batch's journal goes */
+		int r = 0;
+		if (g_jnl_active) { r = sceIoRemove(JNL_PATH); g_jnl_active = 0; }
+		o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, NULL);
+		o_flush();
+		break; }
+	case T_RECOVER: {   /* v4: settle a journal left by an earlier batch (bytes = half-written files removed) */
+		int rm, r = jnl_settle(&rm);
+		o_result(h->seq, r, 0, rm, now_ms() - t0, NULL);
+		o_flush();
 		break; }
 	case T_DELETE: {
 		str_arg(p, sizeof p, pl, n);
@@ -743,6 +875,7 @@ static void session(void) {
 	memset(&st, 0, sizeof st);
 	unsigned t0 = now_ms();
 	g_stop = 0; o_dead = 0; olen = 0; hgot = pgot = in_payload = 0; put.active = 0; put.fd = -1;
+	g_jnl_active = 0;   /* a journal of an earlier session waits (consistent) until the next SBEGIN / RECOVER */
 	if (alloc_bufs() < 0) { logf_("xfer: no memory for buffers"); return; }
 	sem_free = sceKernelCreateSema("PURPXferFree", 0, nbufs, nbufs, NULL);
 	sem_full = sceKernelCreateSema("PURPXferFull", 0, 0, 8, NULL);
@@ -804,8 +937,8 @@ static void session(void) {
 		      st.last_recv, g_tun_err, g_tun_err_a, g_tun_err_b, g_tun_us_cmd / 1000, g_tun_us_data / 1000);
 		g_tun_err = 0; g_tun_us_cmd = g_tun_us_data = 0;
 	}
-	logf_("xfer: session %u: %u files, %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d",
-	      st.sessions, st.files, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs);
+	logf_("xfer: session %u: %u files (%u direct, %u recovered), %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d",
+	      st.sessions, st.files, st.direct, st.recovered, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs);
 	log_flush();
 }
 
@@ -856,7 +989,7 @@ void xfer_stop(void) {
 	if (writer_th >= 0) { sceKernelTerminateDeleteThread(writer_th); writer_th = -1; }
 	if (xfer_th >= 0) { sceKernelTerminateDeleteThread(xfer_th); xfer_th = -1; }
 	if (locked) put_abort();   /* closed, and deleted unless PF_KEEP */
-	else { logf_("xfer: stop: writer still busy after 2 s: cut off, %s left as it is", put.active ? put_tmp() : "nothing"); put.active = 0; put.fd = -1; }
+	else { logf_("xfer: stop: writer still busy after 2 s: cut off, %s left as it is", put.active ? put_tmp() : "nothing"); put.active = 0; put.fd = -1; g_jnl_clean = 0; }
 	if (locked || w_io) link_io_unlock();   /* ours, or the one the cut-off writer held */
 	w_io = 0;
 	if (sem_free >= 0) { sceKernelDeleteSema(sem_free); sem_free = -1; }
