@@ -296,7 +296,9 @@ static void free_bufs(void) {
 /* ---- output (PSP -> PC), batched ---- */
 static unsigned char obuf[8192] __attribute__((aligned(64)));
 static int olen, o_dead;
+static unsigned o_last;   /* last flush (ms) */
 static void o_flush(void) {
+	o_last = now_ms();
 	if (!olen || o_dead) { olen = 0; return; }
 	int r = tun_send(obuf, olen, g_gen);
 	if (r != olen) { o_dead = 1; g_stop = 1; }
@@ -424,6 +426,10 @@ static void put_finish(void) {
 	}
 	TR("put %u done %08X %u ms", put.seq, (unsigned)status, now_ms() - put.t0);
 	o_result(put.seq, status, put.crc, put.done, now_ms() - put.t0, put.path);
+	/* results reach the PC at least every 0.5 s while the writer is busy: before, they only left when 8 KB had piled up
+	 * (~100 files) or the writer idled, and with the last ~4 MB of a batch already in the pipe the PC heard nothing for
+	 * > 20 s on a slow card and gave up (HW 2026-12-05: "link lost" in a 500-file push, the PSP fine mid-file) */
+	if (now_ms() - o_last >= 500) o_flush();
 	put.active = 0;
 }
 /* payload: u64 size, u64 offset, u32 crc, u32 mtime, path */

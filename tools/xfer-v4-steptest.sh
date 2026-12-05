@@ -1,5 +1,5 @@
 #!/bin/bash
-# xfer-v4-steptest.sh [control]: narrow hardware hunt for the drop seen in xfer-v4-hwtest (2026-12-05 16:33).
+# xfer-v4-steptest.sh [control|trace|trace1|plain] [--only N | --from N]: narrow hardware hunt for the drop seen in xfer-v4-hwtest (2026-12-05 16:33).
 # Before: close the PSPURP app (the tunnel takes ONE client); PSP on the cable in dev mode (pspcmd shell), launcher home.
 #   (no arg)  loads the TRACE build (out/pspurp_link_trace.prx: xfer_trace=2, every xfer step flushed to link.log) for
 #             this power cycle, runs the steps (1 file, 5, ... 500; v3 and v4 alternating), stops at the first drop
@@ -17,14 +17,16 @@ trap '"$H/psp-lock" release xfer-v4-steptest >/dev/null' EXIT
 cp "$APP/pspurp/runtimes/pspurp-link/pspurp_link.prx" "$H/run/link-app-bundled.prx"
 c() { timeout 25 "$H/pspcmd.sh" "$@" 2>&1 | grep -v '^HOST0='; }
 TS=$(date +%m%d-%H%M); LOG="$H/logs/xfer-v4-steptest-$TS.txt"; mkdir -p "$H/logs"
-if [ "$1" = control ]; then
-  GOOD=link-app-bundled.prx PRX="$H/run/link-app-bundled.prx" "$R/tools/xfer-tryload.sh"
-  ARGS=--control
-else
-  GOOD=link-app-bundled.prx PRX="$R/out/pspurp_link_trace.prx" "$R/tools/xfer-tryload.sh"
-  ARGS=
-fi
-PSPURP_APP="$APP" "$APP/.venv/bin/python" "$R/tools/xfer-steptest.py" $ARGS 2>&1 | tee "$LOG"
+MODE=${1:-trace}; shift
+case "$MODE" in
+  control) PRX="$H/run/link-app-bundled.prx"; ARGS=--control;;
+  trace)   PRX="$R/out/pspurp_link_trace.prx"; ARGS=;;     # xfer_trace=2: every step flushed to the card (slow)
+  trace1)  PRX="$R/out/pspurp_link_trace1.prx"; ARGS=;;    # xfer_trace=1: steps in link.log, normal flushes
+  plain)   PRX="$R/out/pspurp_link.prx"; ARGS=;;           # no trace
+  *) echo "mode: control | trace | trace1 | plain  [steptest args, e.g. --only 9]"; exit 2;;
+esac
+GOOD=link-app-bundled.prx PRX="$PRX" "$R/tools/xfer-tryload.sh"
+PSPURP_APP="$APP" "$APP/.venv/bin/python" "$R/tools/xfer-steptest.py" $ARGS "$@" 2>&1 | tee "$LOG"
 sleep 2
 c "cp ms0:/PSP/GAME/PSPURPLINK/link.log host0:/link-steptest.log" && mv "$H/run/link-steptest.log" "$H/logs/link-steptest-$TS.log" 2>/dev/null \
   && echo "PSP link.log: $H/logs/link-steptest-$TS.log (last 'xt' lines = the last xfer step begun)" \

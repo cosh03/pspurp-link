@@ -53,15 +53,22 @@ def main() -> int:
     ap.add_argument("--dir", default="ms0:/xfertest/step")
     ap.add_argument("--control", action="store_true")
     ap.add_argument("--from", dest="start", type=int, default=1)
+    ap.add_argument("--only", type=int, default=0, help="run just this step")
+    ap.add_argument("--clean", action="store_true", help="only delete --dir (and a leftover journal) and stop")
     a = ap.parse_args()
     D = a.dir.rstrip("/")
     t = pt.PspTransfer.connect()
     print(f"hello: version {t.hello.version}, launcher {t.hello.in_launcher}, journal_pending {t.hello.journal_pending}, "
           f"free {t.hello.card_free and t.hello.card_free // 2**20} MB, ping {t.ping() * 1000:.0f} ms", flush=True)
     t.delete_batch([D], recursive=True)
+    if a.clean:
+        n = t.recover()
+        print(f"cleaned {D} (journal recovery removed {n})")
+        t.close()
+        return 0
     last = None
     for k, (name, n, size, stream) in enumerate(STEPS, 1):
-        if k < a.start or (a.control and (stream is not False)):
+        if k < a.start or (a.control and (stream is not False)) or (a.only and k != a.only):
             continue
         if stream is not False and (t.hello.version or 0) < pt.STREAM_VERSION:
             print(f"step {k} {name}: skipped (link version {t.hello.version})")
