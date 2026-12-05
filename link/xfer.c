@@ -14,6 +14,7 @@
 #include "usbhostfs.h"
 #include "usbasync.h"
 #include "xfer_status.h"
+#include "pspurp_home.h"
 
 int tun_recv(void *buf, int maxlen, int timeout_ms, unsigned *gen);
 int tun_send(const void *data, int len, unsigned gen);
@@ -57,7 +58,7 @@ struct xhdr { unsigned magic; unsigned short type, flags; unsigned seq, plen; } 
 int g_xfer_chunk_kb = 256, g_xfer_bufs = 3;
 
 /* ---- busy path: the running game's folder (set by the menu plugin / link argv[3]) ---- */
-static char g_busy[160];
+static char g_busy[224];
 int pspurpLinkSetBusyPath(const char *p) {   /* exported; "" clears */
 	int k1 = psplinkSetK1(0);
 	if (!p) g_busy[0] = 0; else { strncpy(g_busy, p, sizeof g_busy - 1); g_busy[sizeof g_busy - 1] = 0; }
@@ -156,11 +157,17 @@ static int path_ok(const char *p) {
 	}
 	return 1;
 }
-#define GAMES_DIR "ms0:/PSP/GAME/PSPURP/games"
+/* PSPURP's games folder: <home>/games. home = ms0:/PSP/GAME/PSPURP, or the folder in ms0:/PSP/PSPURP/home.txt when
+ * PSPURP sits in a CAT_ category folder (pspurp_home.h); read when needed, the PC may move it. b: PSPURP_HOME_MAX + 8 */
+static char *games_dir(char *b) {
+	pspurp_home_get("ms0:", b, PSPURP_HOME_MAX);
+	strcat(b, "/games");
+	return b;
+}
 /* writes (put / delete / rename / mkdir) into the running game's folder are refused */
 static int busy(const char *p) {
 	if (g_busy[0]) return under(p, g_busy);
-	if (!in_launcher()) return under(p, GAMES_DIR);   /* in a game we don't know: every game folder is off limits */
+	if (!in_launcher()) { char g[PSPURP_HOME_MAX + 8]; return under(p, games_dir(g)); }   /* in a game we don't know: every game folder is off limits */
 	return 0;
 }
 static int ncomp(const char *p) {   /* path components after the device: ms0:/PSP/GAME = 2 */
@@ -170,7 +177,10 @@ static int ncomp(const char *p) {   /* path components after the device: ms0:/PS
 }
 /* recursive delete: not the top levels, not PSPURP's own folders */
 static int protected_dir(const char *p) {
-	static const char *keep[] = { "ms0:/PSP/GAME/PSPURP", "ms0:/PSP/GAME/PSPURPLINK", "ms0:/PSP/GAME/PSPLINK", GAMES_DIR, "ms0:/PSP/PSPURP" };
+	char home[PSPURP_HOME_MAX + 8], games[PSPURP_HOME_MAX + 8];
+	pspurp_home_get("ms0:", home, PSPURP_HOME_MAX);
+	const char *keep[] = { "ms0:/PSP/GAME/PSPURP", "ms0:/PSP/GAME/PSPURPLINK", "ms0:/PSP/GAME/PSPLINK", "ms0:/PSP/GAME/PSPURP/games",
+	                       "ms0:/PSP/PSPURP", home, games_dir(games) };
 	int n = ncomp(p);
 	if (n < 2 || (under(p, "ms0:/PSP") && n < 3) || (under(p, "ef0:/PSP") && n < 3)) return 1;
 	for (unsigned i = 0; i < sizeof keep / sizeof keep[0]; i++) {
@@ -561,7 +571,8 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		card_space(&fr, &tot, &cl);
 		struct { unsigned version, chunk, nbufs, flags; unsigned long long free_b, total_b; unsigned cluster; } __attribute__((packed)) r =
 			{ XF_VERSION, chunk, nbufs, in_launcher() ? 1u : 0u, fr, tot, cl };
-		const char *b = g_busy[0] ? g_busy : (in_launcher() ? "" : GAMES_DIR);
+		char g[PSPURP_HOME_MAX + 8];
+		const char *b = g_busy[0] ? g_busy : (in_launcher() ? "" : games_dir(g));
 		o_msg(R_HELLO, h->seq, &r, sizeof r, b, strlen(b));
 		o_flush();
 		break; }

@@ -8,6 +8,7 @@
 #include "link.h"
 #include "usbhostfs.h"
 #include "usbasync.h"
+#include "pspurp_home.h"
 
 static struct AsyncEndpoint g_endp;
 
@@ -236,7 +237,12 @@ static int c_rmr(int argc, char **argv) {
 	sh("rmr %s: %d files removed (%08X)\n", s, files, r);
 	return r < 0 ? ERR : OK;
 }
-#define LAUNCHER "ms0:/PSP/GAME/PSPURP/EBOOT.PBP"
+/* the launcher: <home>/EBOOT.PBP (pspurp_home.h: ms0:/PSP/GAME/PSPURP, or the CAT_ folder in ms0:/PSP/PSPURP/home.txt) */
+static char *launcher_path(char *b) {
+	pspurp_home_get("ms0:", b, PSPURP_HOME_MAX);
+	strcat(b, "/EBOOT.PBP");
+	return b;
+}
 static int c_reset(int argc, char **argv) {
 	(void)argc; (void)argv;
 	char *av[2] = { g_bootfile, g_cwd };
@@ -246,9 +252,10 @@ static int c_reset(int argc, char **argv) {
 }
 static int c_exit(int argc, char **argv) {
 	(void)argc; (void)argv;
-	char *av[2] = { LAUNCHER, "pspurp-return=dev" };
-	sh("Exiting to the PSPURP launcher\n");
-	link_loadexec(LAUNCHER, 2, av);
+	static char l[PSPURP_HOME_MAX + 16];
+	char *av[2] = { launcher_path(l), "pspurp-return=dev" };
+	sh("Exiting to the PSPURP launcher (%s)\n", l);
+	link_loadexec(l, 2, av);
 	return OK;
 }
 static int c_exec(int argc, char **argv) {

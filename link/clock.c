@@ -3,6 +3,7 @@
 #include <pspreg.h>
 #include <string.h>
 #include "link.h"
+#include "pspurp_home.h"
 
 int linkRtcGetCurrentTick(u64 *tick);
 int linkRtcSetCurrentTick(u64 *tick);
@@ -36,11 +37,13 @@ int link_clock_get(unsigned long long *unix_s, int *tz_min, int *dst) {
 	return 0;
 }
 
-/* launcher setting "Sync clock with PC": ms0:/PSP/GAME/PSPURP/state.txt line clock_sync=0 turns automatic sets
+/* launcher setting "Sync clock with PC": <home>/state.txt (pspurp_home.h) line clock_sync=0 turns automatic sets
  * off (a missing line = on) */
 static int clock_sync_on(void) {
-	char b[2048];
-	SceUID fd = sceIoOpen("ms0:/PSP/GAME/PSPURP/state.txt", PSP_O_RDONLY, 0);
+	char b[2048], p[PSPURP_HOME_MAX + 16];
+	pspurp_home_get("ms0:", p, PSPURP_HOME_MAX);
+	strcat(p, "/state.txt");
+	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
 	if (fd < 0) return 1;
 	int n = sceIoRead(fd, b, sizeof b - 1);
 	sceIoClose(fd);

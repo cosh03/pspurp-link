@@ -70,7 +70,10 @@ caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync af
 - Writes go only to `ms0:/` or `ef0:/`, no `..`, <= 230 chars.
 - Busy folder: `pspurpLinkSetBusyPath(path)` (exported by the PSPURPLink library, "" clears) or a link
   argument `busy=<path>` (argv[3+]). Without one, inside a game (no PSPURPLauncher module loaded) the whole
-  `ms0:/PSP/GAME/PSPURP/games` tree is refused. The PC library checks HELLO's busy path too.
+  `<home>/games` tree is refused (home = the folder in `ms0:/PSP/PSPURP/home.txt` when PSPURP sits in a
+  `PSP/GAME/CAT_<name>/` category folder, else `ms0:/PSP/GAME/PSPURP`; `link/pspurp_home.h`, read at each check, so
+  a move by the PC counts at once). The PC library checks HELLO's busy path too. Recursive deletes keep
+  `<home>`, `<home>/games` and the default folders. Shell `exit` LoadExecs `<home>/EBOOT.PBP`.
 - mtime: unix seconds written as the FAT time fields as if they were UTC, read back the same way: round trip
   is exact to FAT's 2 s; files written by other tools (USB storage) differ by the time zone (the library then
   falls back to CRC compare).
@@ -83,7 +86,7 @@ CLOCK (and the shell's `clock [set <unix|-> [tz_min|-] [dst|-] [force]]`) reads/
 (sceRtc_driver 0x9763C138 sceRtcSetCurrentTick, 6.60/6.61 NID) and the XMB's `/CONFIG/DATE` registry keys
 `time_zone_offset` (minutes, -720..840, multiple of 15) and `summer_time` (0/1). Years 2000-2100. Only while
 the launcher runs (PSPURPLauncher module), never in a game (0x8F580002). With `clock_sync=0` in
-ms0:/PSP/GAME/PSPURP/state.txt (launcher setting "Sync clock with PC") only a manual request (flag 1: the PC's
+`<home>/state.txt` (launcher setting "Sync clock with PC") only a manual request (flag 1: the PC's
 Fix button) is done, else 0x8F58000A. The launcher notices the RTC jump and journals it. The XMB reads the
 registry when it starts.
 
