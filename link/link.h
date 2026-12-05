@@ -35,6 +35,14 @@ void logc_(const char *f, ...);         /* link.log only, not to the PC */
 int  link_io_lock(unsigned ms);
 void link_io_unlock(void);
 unsigned now_ms(void);
+/* cardio.c: the Memory Stick write guard (every card write call; shared PSPURP card lock of the menu plugin) */
+void cardio_init(void);
+int  cardio_lock(int ms);   /* ms < 0 forever, 0 try; recursive per thread */
+void cardio_unlock(void);
+int  cardio_shared(void);
+unsigned cardio_user_free_kb(void);
+unsigned cardio_kernel_free_kb(void);
+extern volatile unsigned cardio_refused_mem, cardio_refused_busy;
 int  link_usb_up(char *out, int n);     /* USB: bus start, hostfs start, activate PID 0x1C9 */
 int  link_usb_down(char *out, int n);   /* USB: deactivate, hostfs stop, bus stop */
 void link_loadexec(const char *eboot, int argc, char **argv);   /* stops our USB, LoadExecVSHMs2 */

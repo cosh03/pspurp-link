@@ -244,6 +244,7 @@ static unsigned g_gen;
 static unsigned char scratch[32 * 1024] __attribute__((aligned(64)));   /* hashing, readback, GET */
 
 static void free_bufs(void);
+#define XFER_USER_LEFT_KB 1536
 static void *alloc_aligned(int part, int size, int slot) {
 	SceUID id = sceKernelAllocPartitionMemory(part, "PURPXfer", PSP_SMEM_High, size + 64, NULL);
 	if (id < 0) return NULL;
@@ -270,6 +271,9 @@ static int alloc_bufs(void) {
 				n = 2; wb = 32 * 1024;
 				if ((c + 64) * n + wb > GAME_USER_MAX + 256) continue;
 			}
+			/* the launcher's user memory: never below XFER_USER_LEFT_KB left (with the HOME menu's overlay on top
+			 * it went near the card-breaking ~1 MB; cardio.c) */
+			if (parts[pi] == 2 && launcher && cardio_user_free_kb() < (unsigned)(((c + 64) * n + WBUF_MAX) / 1024 + XFER_USER_LEFT_KB)) continue;
 			unsigned char *m = alloc_aligned(parts[pi], (c + 64) * n, 0);
 			if (!m) continue;
 			chunk = c; nbufs = n;
@@ -966,6 +970,9 @@ static void session(void) {
 	}
 	logf_("xfer: session %u: %u files (%u direct, %u recovered), %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d",
 	      st.sessions, st.files, st.direct, st.recovered, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs);
+	if (cardio_refused_mem || cardio_refused_busy)
+		logf_("card: writes refused so far: %u low memory, %u lock busy (free user %u KB, kernel %u KB)",
+		      cardio_refused_mem, cardio_refused_busy, cardio_user_free_kb(), cardio_kernel_free_kb());
 	log_flush();
 }
 

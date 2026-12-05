@@ -112,12 +112,14 @@ void log_flush(void) {
 	if (pw_quiet || !loglen) return;
 	if (!log_lock(1000)) return;
 	if (pw_quiet || !loglen) { log_unlock(); return; }
+	if (!cardio_lock(1000)) { log_unlock(); return; }   /* the card is busy (menu open, a write): the lines wait */
 	char p[160];
 	if (log_size < 0 || log_size + loglen > LOG_MAX) log_rotate_locked(LOG_MAX - loglen);
 	log_path(p, sizeof p, "link.log");
 	SceUID fd = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
 	if (fd >= 0) { if (sceIoWrite(fd, logbuf, loglen) > 0) log_size += loglen; sceIoClose(fd); }
 	loglen = 0;
+	cardio_unlock();
 	log_unlock();
 }
 /* link.log only (never the USB stdout channel: no extra USB traffic next to a transfer) */
@@ -423,6 +425,7 @@ static int main_thread(SceSize args, void *argp) {
 	g_pspurp = argc > 2 && !strcmp(argv[2], "pspurp");
 	logsema = sceKernelCreateSema("PURPLinkLog", 0, 1, 1, NULL);
 	iosema = sceKernelCreateSema("PURPLinkIO", 0, 1, 1, NULL);
+	cardio_init();
 	log_rotate_locked(65536);   /* link.log over 64 KB -> link.log.old (no other thread yet) */
 	cfg_load();
 	/* argv[3]: "user" = the everyday link the launcher / menu load for everyone while the cable is in: host0: +
@@ -435,6 +438,8 @@ static int main_thread(SceSize args, void *argp) {
 	}
 	logf_("---- pspurp-link %s start: boot %s, loaded by %s, mode %s", LINK_VERSION, g_bootfile,
 	      g_pspurp ? "launcher/menu" : "bootstrap", g_user ? "user" : argc > 3 ? argv[3] : "dev");
+	logf_("card: write lock %s; free user %u KB, kernel %u KB", cardio_shared() ? "shared with the menu plugin" : "local (no menu plugin)",
+	      cardio_user_free_kb(), cardio_kernel_free_kb());
 	logf_("flags: usb=%d shell=%d tty=%d crash=%d powercb=%d psplink_kprintf=%d psplink_excpatch=%d psplink_umd=%d",
 	      g_cfg.usb, g_cfg.shell, g_cfg.tty, g_cfg.crash, g_cfg.powercb, g_cfg.psplink_kprintf, g_cfg.psplink_excpatch, g_cfg.psplink_umd);
 	if (g_cfg.usb) {
