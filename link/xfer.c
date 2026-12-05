@@ -67,8 +67,15 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 
 struct xhdr { unsigned magic; unsigned short type, flags; unsigned seq, plen; } __attribute__((packed));
 
-/* ---- settings (link.ini: xfer_chunk=<KB>, xfer_bufs=<n>) ---- */
+/* ---- settings (link.ini: xfer_chunk=<KB>, xfer_bufs=<n>, xfer_trace=<0|1|2>) ---- */
 int g_xfer_chunk_kb = 256, g_xfer_bufs = 3;
+#ifndef XFER_TRACE_DEFAULT
+#define XFER_TRACE_DEFAULT 0
+#endif
+int g_xfer_trace = XFER_TRACE_DEFAULT;
+/* step trace for hardware hunts: TR(...) = a link.log line; at level 2 flushed to the card before the step runs, so the
+ * last line on the card after a crash / reset names the step that never finished */
+#define TR(...) do { if (g_xfer_trace) { logc_("xt " __VA_ARGS__); if (g_xfer_trace > 1) log_flush(); } } while (0)
 
 /* ---- busy path: the running game's folder (set by the menu plugin / link argv[3]) ---- */
 static char g_busy[224];
@@ -370,15 +377,18 @@ static void put_finish(void) {
 	wflush();
 	int status = put.err;
 	if (put.jnl) {   /* the journal is on the card (synced) before the batch's first file: only then direct writes */
+		TR("sbegin %u journal close (%u of %u bytes, err %08X)", put.seq, (unsigned)put.done, (unsigned)put.size, (unsigned)status);
 		if (put.fd >= 0) { int r = sceIoClose(put.fd); put.fd = -1; if (r < 0 && !status) status = r; }
 		if (!status && put.done != put.size) status = XE_SIZE;
-		if (!status && put.size) { int r = sceIoSync("ms0:", 0); if (r < 0) status = r; }
+		if (!status && put.size) { TR("sbegin %u sync", put.seq); int r = sceIoSync("ms0:", 0); if (r < 0) status = r; }
+		TR("sbegin %u done %08X", put.seq, (unsigned)status);
 		if (status && status != (int)XE_BUSY) sceIoRemove(JNL_PATH);
 		g_jnl_active = !status && put.size;
 		o_result(put.seq, status, 0, put.done, now_ms() - put.t0, NULL);
 		put.active = 0;
 		return;
 	}
+	TR("put %u finish: close (%u bytes, err %08X)", put.seq, (unsigned)put.done, (unsigned)status);
 	if (put.fd >= 0) { t = now_ms(); int r = sceIoClose(put.fd); st.t_close += now_ms() - t; put.fd = -1; if (r < 0 && !status) status = r; }
 	const char *tmp = (put.flags & PF_NOPART) ? put.path : put.part;
 	if (!status && put.done != put.size) status = XE_SIZE;
@@ -412,6 +422,7 @@ static void put_finish(void) {
 		else if (xs->files && xs->file_no >= xs->files) xs->state = XS_DONE;
 		xs_end();
 	}
+	TR("put %u done %08X %u ms", put.seq, (unsigned)status, now_ms() - put.t0);
 	o_result(put.seq, status, put.crc, put.done, now_ms() - put.t0, put.path);
 	put.active = 0;
 }
@@ -435,6 +446,7 @@ static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int
 		xs_end();
 	}
 	put.size = size; put.left = off <= size ? size - off : 0; put.active = 1;
+	TR("put %u begin flags %02X size %u off %u jnl %d %s", seq, flags, (unsigned)size, (unsigned)off, g_jnl_active, put.path);
 	if (off > size) { put.err = XE_PROTO; goto check_end; }
 	if (!path_ok(put.path)) { put.err = XE_PATH; goto check_end; }
 	if (busy(put.path)) { put.err = XE_BUSY; goto check_end; }
@@ -456,18 +468,22 @@ static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int
 			/* journaled new file: straight to its final name. Never over an existing file: EXCL, and (in case the FAT
 			 * driver ignores EXCL) no TRUNC + an end check: a file that is there after all goes the .part way */
 			int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL;
+			TR("put %u direct open %s", seq, put.path);
 			SceUID fd = sceIoOpen(put.path, om, 0777);
-			if (fd < 0 && fd != (SceUID)0x80010011) { mkdirs(put.path, 0); fd = sceIoOpen(put.path, om, 0777); }
-			if (fd >= 0 && sceIoLseek(fd, 0, PSP_SEEK_END) != 0) { sceIoClose(fd); fd = 0x80010011; }
+			if (fd == (SceUID)0x80010002) { mkdirs(put.path, 0); fd = sceIoOpen(put.path, om, 0777); }
+			long long end = fd >= 0 ? sceIoLseek(fd, 0, PSP_SEEK_END) : 0;
+			TR("put %u direct open -> %08X end %d", seq, (unsigned)fd, (int)end);
+			if (fd >= 0 && end != 0) { sceIoClose(fd); fd = 0x80010011; }
 			if (fd >= 0) { put.fd = fd; put.flags |= PF_NOPART; }
-			else if (fd != (SceUID)0x80010011) put.err = fd;
-			else put.flags &= ~PF_NEW;   /* it IS there: the normal replace (old one removed before the rename) */
+			else if (fd == (SceUID)0x80010011) put.flags &= ~PF_NEW;   /* it IS there: the normal replace */
+			/* any other refusal (a driver without EXCL?): the .part way below, as for every other file */
 		}
 		if (put.fd < 0 && !put.err) {
 			int om = PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC;
 			put.fd = sceIoOpen(tmp, om, 0777);
 			if (put.fd < 0) { mkdirs(put.path, 0); put.fd = sceIoOpen(tmp, om, 0777); }
 			if (put.fd < 0) put.err = put.fd;
+			TR("put %u open %s -> %08X", seq, tmp, (unsigned)put.fd);
 		}
 	}
 	st.t_open += now_ms() - t;
@@ -661,6 +677,7 @@ static void str_arg(char *d, int dn, const unsigned char *s, int n) { if (n > dn
 static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 	char p[240];
 	unsigned t0 = now_ms();
+	if (h->type != T_PUT) TR("cmd %u type %u flags %02X len %d", h->seq, h->type, h->flags, n);
 	switch (h->type) {
 	case T_HELLO: {
 		unsigned long long fr = 0, tot = 0; unsigned cl = 0;
@@ -709,7 +726,9 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		memcpy(&files, pl, 4); memcpy(&bytes, pl + 4, 8); memcpy(&ll, pl + 12, 4);
 		xs_new_batch(files, bytes, (const char *)pl + 16, n - 16);
 		if (!files) { xs_begin(); if (xs) xs->state = XS_DONE; xs_end(); }
+		TR("sbegin %u files %u list %u: settle old journal (clean %d)", h->seq, files, ll, g_jnl_clean);
 		int rm, r = jnl_settle(&rm);
+		TR("sbegin %u settle -> %08X (%d removed), open journal", h->seq, (unsigned)r, rm);
 		g_jnl_active = 0;
 		memset(&put, 0, sizeof put);
 		wfill = 0;
@@ -724,6 +743,7 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 			if (put.fd < 0) { mkdirs(JNL_PATH, 0); put.fd = sceIoOpen(JNL_PATH, om, 0777); }
 			if (put.fd < 0) put.err = put.fd;
 		}
+		TR("sbegin %u journal open -> %08X", h->seq, (unsigned)put.fd);
 		if (!put.left) put_finish();
 		break; }
 	case T_SCOMMIT: {   /* v4: the PC checked the verify list: the batch's journal goes */
@@ -873,6 +893,7 @@ static int writer_thread(SceSize args, void *argp) {
 
 static void session(void) {
 	memset(&st, 0, sizeof st);
+	TR("session start (journal clean %d)", g_jnl_clean);
 	unsigned t0 = now_ms();
 	g_stop = 0; o_dead = 0; olen = 0; hgot = pgot = in_payload = 0; put.active = 0; put.fd = -1;
 	g_jnl_active = 0;   /* a journal of an earlier session waits (consistent) until the next SBEGIN / RECOVER */

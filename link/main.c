@@ -120,6 +120,17 @@ void log_flush(void) {
 	loglen = 0;
 	log_unlock();
 }
+/* link.log only (never the USB stdout channel: no extra USB traffic next to a transfer) */
+void logc_(const char *f, ...) {
+	char line[300];
+	int n = fmt(line, sizeof line, "[%u.%03u] ", now_ms() / 1000, now_ms() % 1000);
+	va_list ap; va_start(ap, f); n += vfmt(line + n, sizeof line - n - 1, f, ap); va_end(ap);
+	line[n++] = '\n'; line[n] = 0;
+	if (log_lock(200)) {
+		if (loglen + n < (int)sizeof logbuf) { memcpy(logbuf + loglen, line, n); loglen += n; }
+		log_unlock();
+	}
+}
 void logf_(const char *f, ...) {
 	char line[300];
 	int n = fmt(line, sizeof line, "[%u.%03u] ", now_ms() / 1000, now_ms() % 1000);
@@ -172,7 +183,7 @@ static void cfg_load(void) {
 				if (!strncmp(l, keys[i].k, kl) && l[kl] == '=') *keys[i].v = (l[kl + 1] == '1');
 			}
 		if (*l != '#') {   /* numbers: xfer engine */
-			static const struct { const char *k; int *v; } nkeys[] = { {"xfer_chunk", &g_xfer_chunk_kb}, {"xfer_bufs", &g_xfer_bufs}, {"xfer_req", &g_tun_req_kb} };
+			static const struct { const char *k; int *v; } nkeys[] = { {"xfer_chunk", &g_xfer_chunk_kb}, {"xfer_bufs", &g_xfer_bufs}, {"xfer_req", &g_tun_req_kb}, {"xfer_trace", &g_xfer_trace} };
 			for (unsigned i = 0; i < sizeof nkeys / sizeof nkeys[0]; i++) {
 				int kl = strlen(nkeys[i].k);
 				if (!strncmp(l, nkeys[i].k, kl) && l[kl] == '=') *nkeys[i].v = strtoul(l + kl + 1, NULL, 10);

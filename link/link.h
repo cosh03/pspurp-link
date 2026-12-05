@@ -29,6 +29,7 @@ int  fmt(char *buf, int n, const char *f, ...);
 int  vfmt(char *buf, int n, const char *f, va_list ap);
 void logf_(const char *f, ...);         /* link.log (+ PC stdout when linked); buffered while suspended */
 void log_flush(void);
+void logc_(const char *f, ...);         /* link.log only, not to the PC */
 /* one Memory Stick writer at a time inside the link (xfer writer, shell cp/rm/mv/...): ms = 0 waits forever;
  * returns 0 on a timeout (then write nothing) */
 int  link_io_lock(unsigned ms);
@@ -45,7 +46,7 @@ void sh(const char *f, ...);
 void sh_raw(const void *d, int n);
 
 /* xfer.c: batch transfer engine over the usbhostfs tunnel (XFER.md) */
-extern int g_xfer, g_xfer_chunk_kb, g_xfer_bufs;
+extern int g_xfer, g_xfer_chunk_kb, g_xfer_bufs, g_xfer_trace;   /* xfer_trace: 1 = a link.log line per xfer step, 2 = + flushed to the card at once (crash-safe) */
 int  link_quiet(void);   /* main.c: suspended / just resumed: no USB or file writes */
 void xfer_start(void);
 void xfer_stop(void);   /* threads terminated, objects deleted: before LoadExec / module_stop */
