@@ -47,6 +47,14 @@ PSP_MODULE_INFO("PSPURPLink", 0x1000, 1, 0);
 struct link_cfg g_cfg = { LINK_DEF_USB, LINK_DEF_SHELL, LINK_DEF_TTY, LINK_DEF_CRASH, LINK_DEF_POWERCB, 0, 0, 0 };
 char g_bootfile[128] = "ms0:/PSP/GAME/PSPURPLINK/EBOOT.PBP";
 char g_bootdir[128] = "ms0:/PSP/GAME/PSPURPLINK/";
+const char *link_root(void) {
+	char c = g_bootfile[0] | 0x20;
+	return c == 'e' && (g_bootfile[1] | 0x20) == 'f' && g_bootfile[2] == '0' && g_bootfile[3] == ':' ? "ef0:" : "ms0:";
+}
+void link_dev(char *p) {
+	if (p && (p[0] | 0x20) == 'm' && (p[1] | 0x20) == 's' && p[2] == '0' && p[3] == ':' && link_root()[0] == 'e')
+		{ p[0] = 'e'; p[1] = 'f'; }
+}
 char g_cwd[128] = "host0:/";
 static int g_pspurp;              /* argv[2] == "pspurp": loaded by the launcher / menu plugin */
 int g_user;                       /* argv[3] == "user": the everyday link (see main_thread) */

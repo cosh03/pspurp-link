@@ -41,7 +41,7 @@ int link_clock_get(unsigned long long *unix_s, int *tz_min, int *dst) {
  * off (a missing line = on) */
 static int clock_sync_on(void) {
 	char b[2048], p[PSPURP_HOME_MAX + 16];
-	pspurp_home_get("ms0:", p, PSPURP_HOME_MAX);
+	pspurp_home_get(link_root(), p, PSPURP_HOME_MAX);
 	strcat(p, "/state.txt");
 	SceUID fd = sceIoOpen(p, PSP_O_RDONLY, 0);
 	if (fd < 0) return 1;

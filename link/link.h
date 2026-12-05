@@ -21,6 +21,10 @@ struct link_cfg {
 };
 extern struct link_cfg g_cfg;
 extern char g_bootfile[128];   /* argv[0]: the EBOOT `reset` restarts (our bootstrap) */
+/* the storage PSPURP runs from: the device of g_bootfile ("ms0:", or "ef0:" on a PSP Go's internal storage) */
+const char *link_root(void);
+/* a "ms0:" path from the PC (the app always names ms0:) onto that storage, in place (ef0: has the same length) */
+void link_dev(char *path);
 extern char g_bootdir[128];    /* its folder: link.ini, link.log */
 extern char g_cwd[128];
 

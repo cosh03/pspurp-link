@@ -222,7 +222,7 @@ static int c_cpr(int argc, char **argv) {
 	unsigned t0 = now_ms();
 	int r = tree(s, d, 0, &files, &bytes);
 	unsigned t1 = now_ms();
-	int sy = sceIoSync("ms0:", 0);
+	int sy = sceIoSync(link_root(), 0);
 	unsigned t2 = now_ms();
 	sh("cpr %s -> %s: %d files, %d bytes, copy %u ms + sync %u ms (%08X), %d KB/s\n", s, d, files, bytes, t1 - t0, t2 - t1, sy,
 	   (t2 - t0) ? (int)((unsigned)bytes / (t2 - t0) * 1000 / 1024) : 0);
@@ -239,7 +239,7 @@ static int c_rmr(int argc, char **argv) {
 }
 /* the launcher: <home>/EBOOT.PBP (pspurp_home.h: ms0:/PSP/GAME/PSPURP, or the CAT_ folder in ms0:/PSP/PSPURP/home.txt) */
 static char *launcher_path(char *b) {
-	pspurp_home_get("ms0:", b, PSPURP_HOME_MAX);
+	pspurp_home_get(link_root(), b, PSPURP_HOME_MAX);
 	strcat(b, "/EBOOT.PBP");
 	return b;
 }

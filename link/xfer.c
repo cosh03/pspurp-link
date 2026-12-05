@@ -44,7 +44,13 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
  * every listed direct file whose size or mtime is wrong (and every listed .part), then the journal. */
 #define JF_DIRECT   0x01
 #define JF_KEEP     0x02   /* the PC resumes this file: keep its .part */
-#define JNL_PATH    "ms0:/PSP/PSPURP/xfer-journal.bin"
+static const char *jnl_path(void) {
+	static char b[48];
+	strcpy(b, link_root());
+	strcat(b, "/PSP/PSPURP/xfer-journal.bin");
+	return b;
+}
+#define JNL_PATH    jnl_path()
 #define JNL_MAX     (4 * 1024 * 1024)
 #define JE_HDR      20
 /* DELETE / MANIFEST flags */
@@ -166,7 +172,8 @@ static int under(const char *path, const char *dir) {
 	for (int i = 0; i < n; i++) if (lc(path[i]) != lc(dir[i])) return 0;
 	return path[n] == 0 || path[n] == '/';
 }
-static int path_ok(const char *p) {
+static int path_ok(char *p) {
+	link_dev(p);   /* the PC names ms0:; on a PSP Go's internal storage that is ef0: */
 	int n = strlen(p);
 	if (n < 6 || n > 230) return 0;
 	if (!has_prefix_ci(p, "ms0:/") && !has_prefix_ci(p, "ef0:/")) return 0;
@@ -180,7 +187,7 @@ static int path_ok(const char *p) {
 /* PSPURP's games folder: <home>/games. home = ms0:/PSP/GAME/PSPURP, or the folder in ms0:/PSP/PSPURP/home.txt when
  * PSPURP sits in a CAT_ category folder (pspurp_home.h); read when needed, the PC may move it. b: PSPURP_HOME_MAX + 8 */
 static char *games_dir(char *b) {
-	pspurp_home_get("ms0:", b, PSPURP_HOME_MAX);
+	pspurp_home_get(link_root(), b, PSPURP_HOME_MAX);
 	strcat(b, "/games");
 	return b;
 }
@@ -198,9 +205,11 @@ static int ncomp(const char *p) {   /* path components after the device: ms0:/PS
 /* recursive delete: not the top levels, not PSPURP's own folders */
 static int protected_dir(const char *p) {
 	char home[PSPURP_HOME_MAX + 8], games[PSPURP_HOME_MAX + 8];
-	pspurp_home_get("ms0:", home, PSPURP_HOME_MAX);
-	const char *keep[] = { "ms0:/PSP/GAME/PSPURP", "ms0:/PSP/GAME/PSPURPLINK", "ms0:/PSP/GAME/PSPLINK", "ms0:/PSP/GAME/PSPURP/games",
-	                       "ms0:/PSP/PSPURP", home, games_dir(games) };
+	pspurp_home_get(link_root(), home, PSPURP_HOME_MAX);
+	char k0[24] = "ms0:/PSP/GAME/PSPURP", k1[28] = "ms0:/PSP/GAME/PSPURPLINK", k2[24] = "ms0:/PSP/GAME/PSPLINK",
+	     k3[32] = "ms0:/PSP/GAME/PSPURP/games", k4[20] = "ms0:/PSP/PSPURP";
+	link_dev(k0); link_dev(k1); link_dev(k2); link_dev(k3); link_dev(k4);
+	const char *keep[] = { k0, k1, k2, k3, k4, home, games_dir(games) };
 	int n = ncomp(p);
 	if (n < 2 || (under(p, "ms0:/PSP") && n < 3) || (under(p, "ef0:/PSP") && n < 3)) return 1;
 	for (unsigned i = 0; i < sizeof keep / sizeof keep[0]; i++) {
@@ -386,7 +395,7 @@ static void put_finish(void) {
 		TR("sbegin %u journal close (%u of %u bytes, err %08X)", put.seq, (unsigned)put.done, (unsigned)put.size, (unsigned)status);
 		if (put.fd >= 0) { int r = sceIoClose(put.fd); put.fd = -1; if (r < 0 && !status) status = r; }
 		if (!status && put.done != put.size) status = XE_SIZE;
-		if (!status && put.size) { TR("sbegin %u sync", put.seq); int r = sceIoSync("ms0:", 0); if (r < 0) status = r; }
+		if (!status && put.size) { TR("sbegin %u sync", put.seq); int r = sceIoSync(link_root(), 0); if (r < 0) status = r; }
 		TR("sbegin %u done %08X", put.seq, (unsigned)status);
 		if (status && status != (int)XE_BUSY) sceIoRemove(JNL_PATH);
 		g_jnl_active = !status && put.size;
@@ -420,7 +429,7 @@ static void put_finish(void) {
 		sceIoChstat(put.path, &s, 0x20);   /* FIO_CST_MT; failure is not fatal */
 		st.t_meta += now_ms() - t;
 	}
-	if (!status && (put.flags & PF_SYNC)) sceIoSync("ms0:", 0);
+	if (!status && (put.flags & PF_SYNC)) sceIoSync(link_root(), 0);
 	if (!status) { st.files++; if ((put.flags & PF_NOPART) && g_jnl_active) st.direct++; }
 	if (xs) {
 		xs_begin();
@@ -532,7 +541,7 @@ struct dgi { unsigned btotal, bfree, unk, ssize, sects; };
 static int card_space(unsigned long long *fr, unsigned long long *tot, unsigned *cl) {
 	struct dgi info; struct dgi *p = &info;
 	memset(&info, 0, sizeof info);
-	int r = sceIoDevctl("ms0:", 0x02425818, &p, sizeof p, NULL, 0);
+	int r = sceIoDevctl(link_root(), 0x02425818, &p, sizeof p, NULL, 0);
 	if (r < 0) return r;
 	*cl = info.ssize * info.sects;
 	*fr = (unsigned long long)info.bfree * *cl;
@@ -829,14 +838,14 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		o_msg(R_DONE, h->seq, &d, sizeof d, NULL, 0);
 		break; }
 	case T_GET: do_get(h->seq, pl, n); break;
-	case T_SYNC: { int r = sceIoSync("ms0:", 0); o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, NULL); o_flush(); break; }
+	case T_SYNC: { int r = sceIoSync(link_root(), 0); o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, NULL); o_flush(); break; }
 	case T_CLEAN: {
 		str_arg(p, sizeof p, pl, n);
 		int cnt = 0, r = path_ok(p) ? clean_parts(p, &cnt, 0) : (int)XE_PATH;
 		o_result(h->seq, r < 0 ? r : 0, 0, cnt, now_ms() - t0, p);
 		break; }
 	case T_BYE: {
-		int r = sceIoSync("ms0:", 0);
+		int r = sceIoSync(link_root(), 0);
 		o_result(h->seq, r < 0 ? r : 0, 0, st.bytes, now_ms() - t0, NULL);
 		o_flush();
 		g_stop = 1;
