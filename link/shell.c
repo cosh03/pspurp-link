@@ -304,26 +304,29 @@ static int c_scrshot(int argc, char **argv) {
 	if (!wait_vblank || !get_vcount) { if (blk >= 0) sceKernelFreePartitionMemory(blk); blk = -1; buf = NULL; }
 	int copied = 0;
 	if (buf) {
+		/* no new kernel imports (the import table stays the HW-proven one): priority via ThreadManForUser */
+		int (*chpri)(SceUID, int) = link_find_export("sceThreadManager", "ThreadManForUser", 0x71BC9871);
 		SceKernelThreadInfo ti; memset(&ti, 0, sizeof ti); ti.size = sizeof ti;
-		int oldpri = sceKernelReferThreadStatus(sceKernelGetThreadId(), &ti) >= 0 ? ti.currentPriority : 0x20;
-		sceKernelChangeThreadPriority(0, 8);
+		int oldpri = sceKernelReferThreadStatus(sceKernelGetThreadId(), &ti) >= 0 ? ti.currentPriority : 0;
+		if (chpri && oldpri) chpri(0, 8);
 		for (tries = 1; tries <= 8 && !ok; tries++) {
 			wait_vblank();
 			void *t1 = NULL; int bw1 = 0, pf1 = 0, sy1 = 0;
 			if (sceDisplay_driver_5B5AEFAD(pri, &t1, &bw1, &pf1, &sy1) < 0 || !t1 || bw1 <= 0 || bw1 > 1024 || pf1 != pf) continue;
 			unsigned vc = get_vcount(), t0 = sceKernelGetSystemTimeLow();
-			sceKernelDcacheWritebackInvalidateAll();   /* game's dirty lines out; then fast cached line fills */
 			const unsigned char *src = (const unsigned char *)(((unsigned)t1 & 0x1FFFFFFF) | 0x80000000);
+			unsigned span = (unsigned)271 * bw1 * bpp + rowb;
+			sceKernelDcacheWritebackInvalidateRange((void *)src, span);   /* game's dirty lines out; then cached line fills */
 			for (int y = 0; y < 272; y++) memcpy(buf + y * rowb, src + (unsigned)y * bw1 * bpp, rowb);
 			us = sceKernelGetSystemTimeLow() - t0; copied = 1;
-			sceKernelDcacheWritebackInvalidateAll();   /* drop our VRAM lines: nobody may read them stale later */
+			sceKernelDcacheWritebackInvalidateRange((void *)src, span);   /* drop our lines: nobody may read them stale later */
 			void *t2 = NULL; int bw2 = 0, pf2 = 0, sy2 = 0;
 			sceDisplay_driver_5B5AEFAD(pri, &t2, &bw2, &pf2, &sy2);
 			vbl = (int)(get_vcount() - vc);
 			if (t2 == t1 && pf2 == pf) { ok = 1; top = t1; bw = bw1; }
 		}
 		tries--;
-		sceKernelChangeThreadPriority(0, oldpri);
+		if (chpri && oldpri) chpri(0, oldpri);
 		if (!copied) { sceKernelFreePartitionMemory(blk); blk = -1; buf = NULL; }   /* format kept changing */
 	}
 	unsigned a = (unsigned)top;
