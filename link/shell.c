@@ -268,11 +268,17 @@ static int c_exec(int argc, char **argv) {
 	link_loadexec(p, n, av);
 	return OK;
 }
-/* scrshot path [pri]: the current frame buffer -> 24-bit BMP (shot.sh). Reads VRAM uncached a few rows at a
- * time: no big allocation, no Media Engine / volatile memory (PSPLink's 512 KB partition-4 buffer hung the ME
- * during movies). Refused while sceMpeg is loaded unless the last argument is "force". */
+/* scrshot path [pri] [force]: the displayed frame -> 24-bit BMP (shot.sh). Tear-free: right after a vblank the
+ * displayed buffer is copied in one go (cached reads, a few ms, raised priority) into a temporary RAM block, then
+ * the top address is read again; if the game flipped meanwhile (the copied buffer may be redrawn) it retries, up to
+ * 8 times. The BMP is then written from RAM. Before (2026-12-06) VRAM was read 8 rows per USB write while the game
+ * kept flipping/drawing: half-redrawn captures. Block: kernel partition first, user partition only if >= 1.5 MB
+ * stays free (no partition 4/5: PSPLink's 512 KB partition-4 buffer hung the ME during movies); no block -> the old
+ * direct strip read ("may tear" in the reply). Refused while sceMpeg is loaded unless the last argument is "force". */
 int sceDisplay_driver_5B5AEFAD(int pri, void **topaddr, int *bufferwidth, int *pixelformat, int *sync);
+void *link_find_export(const char *mod, const char *lib, unsigned nid);   /* remote.c */
 static unsigned char shotrows[8 * 480 * 3];
+#define SHOT_USER_LEFT_KB 1536
 static int c_scrshot(int argc, char **argv) {
 	int force = !strcmp(argv[argc - 1], "force");
 	int pri = (argc > 2 && !force) ? (int)num(argv[2]) : 2;
@@ -281,11 +287,52 @@ static int c_scrshot(int argc, char **argv) {
 	}
 	void *top = NULL; int bw = 0, pf = 0, sy = 0;
 	if (sceDisplay_driver_5B5AEFAD(pri, &top, &bw, &pf, &sy) < 0 || !top || bw <= 0 || bw > 1024) { sh("scrshot: no frame buffer\n"); return ERR; }
+	int bpp = pf == 3 ? 4 : 2, rowb = 480 * bpp, sz = rowb * 272;
+	/* temporary RAM block for the whole frame */
+	SceUID blk = -1; unsigned char *buf = NULL;
+	for (int i = 0; i < 2 && blk < 0; i++) {
+		int p = i + 1;
+		if (p == 2 && sceKernelPartitionTotalFreeMemSize(2) - (sz + 64) < SHOT_USER_LEFT_KB * 1024) continue;
+		if (sceKernelPartitionMaxFreeMemSize(p) < sz + 64) continue;
+		blk = sceKernelAllocPartitionMemory(p, "PURPShot", PSP_SMEM_High, sz + 64, NULL);
+		if (blk >= 0) buf = (unsigned char *)(((unsigned)sceKernelGetBlockHeadAddr(blk) + 63) & ~63u);
+	}
+	int tries = 0, ok = 0, vbl = 0; unsigned us = 0;
+	/* user-library NIDs (stable; sceDisplay_driver NIDs are randomized on 6.60: a wrong import = no link) */
+	int (*wait_vblank)(void) = link_find_export("sceDisplay_Service", "sceDisplay", 0x984C27E7);   /* WaitVblankStart */
+	unsigned (*get_vcount)(void) = link_find_export("sceDisplay_Service", "sceDisplay", 0x9C6EAAD7);   /* GetVcount */
+	if (!wait_vblank || !get_vcount) { if (blk >= 0) sceKernelFreePartitionMemory(blk); blk = -1; buf = NULL; }
+	int copied = 0;
+	if (buf) {
+		SceKernelThreadInfo ti; memset(&ti, 0, sizeof ti); ti.size = sizeof ti;
+		int oldpri = sceKernelReferThreadStatus(sceKernelGetThreadId(), &ti) >= 0 ? ti.currentPriority : 0x20;
+		sceKernelChangeThreadPriority(0, 8);
+		for (tries = 1; tries <= 8 && !ok; tries++) {
+			wait_vblank();
+			void *t1 = NULL; int bw1 = 0, pf1 = 0, sy1 = 0;
+			if (sceDisplay_driver_5B5AEFAD(pri, &t1, &bw1, &pf1, &sy1) < 0 || !t1 || bw1 <= 0 || bw1 > 1024 || pf1 != pf) continue;
+			unsigned vc = get_vcount(), t0 = sceKernelGetSystemTimeLow();
+			sceKernelDcacheWritebackInvalidateAll();   /* game's dirty lines out; then fast cached line fills */
+			const unsigned char *src = (const unsigned char *)(((unsigned)t1 & 0x1FFFFFFF) | 0x80000000);
+			for (int y = 0; y < 272; y++) memcpy(buf + y * rowb, src + (unsigned)y * bw1 * bpp, rowb);
+			us = sceKernelGetSystemTimeLow() - t0; copied = 1;
+			sceKernelDcacheWritebackInvalidateAll();   /* drop our VRAM lines: nobody may read them stale later */
+			void *t2 = NULL; int bw2 = 0, pf2 = 0, sy2 = 0;
+			sceDisplay_driver_5B5AEFAD(pri, &t2, &bw2, &pf2, &sy2);
+			vbl = (int)(get_vcount() - vc);
+			if (t2 == t1 && pf2 == pf) { ok = 1; top = t1; bw = bw1; }
+		}
+		tries--;
+		sceKernelChangeThreadPriority(0, oldpri);
+		if (!copied) { sceKernelFreePartitionMemory(blk); blk = -1; buf = NULL; }   /* format kept changing */
+	}
 	unsigned a = (unsigned)top;
-	a = (a & 0x80000000) ? (a | 0xA0000000) : (a | 0x40000000);   /* uncached */
+	a = (a & 0x80000000) ? (a | 0xA0000000) : (a | 0x40000000);   /* uncached (direct mode) */
+	const unsigned char *base = buf ? buf : (const unsigned char *)a;
+	int stride = buf ? rowb : bw * bpp;
 	char path[200]; resolve(argv[1], path, sizeof path);
 	SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-	if (fd < 0) { sh("scrshot: open %s %08X\n", path, fd); return ERR; }
+	if (fd < 0) { if (blk >= 0) sceKernelFreePartitionMemory(blk); sh("scrshot: open %s %08X\n", path, fd); return ERR; }
 	unsigned char h[54]; memset(h, 0, sizeof h);
 	unsigned img = 480 * 272 * 3, fsz = img + 54;
 	h[0] = 'B'; h[1] = 'M';
@@ -293,10 +340,10 @@ static int c_scrshot(int argc, char **argv) {
 	unsigned w = 480, ht = 272; memcpy(h + 18, &w, 4); memcpy(h + 22, &ht, 4);
 	h[26] = 1; h[28] = 24; memcpy(h + 34, &img, 4);
 	sceIoWrite(fd, h, sizeof h);
-	int bpp = pf == 3 ? 4 : 2, rows = 0;
+	int rows = 0;
 	for (int y = 271; y >= 0; y--) {   /* BMP: bottom row first */
 		unsigned char *o = shotrows + rows * 480 * 3;
-		const unsigned char *row = (const unsigned char *)(a + (unsigned)y * bw * bpp);
+		const unsigned char *row = base + (unsigned)y * stride;
 		for (int x = 0; x < 480; x++, o += 3) {
 			unsigned r, g, b;
 			if (pf == 3) { const unsigned char *p = row + x * 4; r = p[0]; g = p[1]; b = p[2]; }
@@ -311,7 +358,10 @@ static int c_scrshot(int argc, char **argv) {
 		if (++rows == 8 || y == 0) { sceIoWrite(fd, shotrows, rows * 480 * 3); rows = 0; }
 	}
 	sceIoClose(fd);
-	sh("scrshot: %s (format %d, width %d)\n", path, pf, bw);
+	if (blk >= 0) sceKernelFreePartitionMemory(blk);
+	if (!buf) sh("scrshot: %s (format %d, width %d, direct (no %d KB block or no vblank wait), may tear)\n", path, pf, bw, sz / 1024);
+	else sh("scrshot: %s (format %d, width %d, copy %u us, try %d, vblanks %d%s)\n", path, pf, bw, us, tries, vbl,
+	        ok ? "" : ", may tear: flipped during every copy");
 	return OK;
 }
 static int c_link(int argc, char **argv) { (void)argc; (void)argv; link_status(out_line); return OK; }

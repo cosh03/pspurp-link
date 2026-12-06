@@ -27,7 +27,7 @@
 #include "link.h"
 
 /* ---- kernel exports by NID (6.60/6.61) ---- */
-static void *find_export(const char *mod, const char *lib, unsigned nid) {
+void *link_find_export(const char *mod, const char *lib, unsigned nid) {
 	SceModule *m = sceKernelFindModuleByName(mod);
 	if (!m) return 0;
 	unsigned char *ent = m->ent_top;
@@ -49,11 +49,11 @@ static int resolved;
 static void resolve_all(void) {
 	if (resolved) return;
 	resolved = 1;
-	btn_emu = find_export("sceController_Service", "sceCtrl_driver", 0x5130DAE3);   /* sceCtrlSetButtonEmulation */
-	ana_emu = find_export("sceController_Service", "sceCtrl_driver", 0xDB76878D);   /* sceCtrlSetAnalogEmulation */
-	req_suspend = find_export("scePower_Service", "scePower_driver", 0x5C1333B7);   /* scePowerRequestSuspend */
-	sys_read_clock = find_export("sceSYSCON_Driver", "sceSyscon_driver", 0xF436BB12);   /* sceSysconReadClock */
-	sys_write_alarm = find_export("sceSYSCON_Driver", "sceSyscon_driver", 0x80711575);  /* sceSysconWriteAlarm */
+	btn_emu = link_find_export("sceController_Service", "sceCtrl_driver", 0x5130DAE3);   /* sceCtrlSetButtonEmulation */
+	ana_emu = link_find_export("sceController_Service", "sceCtrl_driver", 0xDB76878D);   /* sceCtrlSetAnalogEmulation */
+	req_suspend = link_find_export("scePower_Service", "scePower_driver", 0x5C1333B7);   /* scePowerRequestSuspend */
+	sys_read_clock = link_find_export("sceSYSCON_Driver", "sceSyscon_driver", 0xF436BB12);   /* sceSysconReadClock */
+	sys_write_alarm = link_find_export("sceSYSCON_Driver", "sceSyscon_driver", 0x80711575);  /* sceSysconWriteAlarm */
 	logf_("input: ButtonEmulation %08X AnalogEmulation %08X RequestSuspend %08X ReadClock %08X WriteAlarm %08X",
 	      (unsigned)btn_emu, (unsigned)ana_emu, (unsigned)req_suspend, (unsigned)sys_read_clock, (unsigned)sys_write_alarm);
 }
