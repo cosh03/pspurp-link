@@ -89,11 +89,26 @@ static void fd_add(SceUID fd) { for (int i = 0; i < NFD; i++) if (!wfd[i]) { wfd
 static int fd_has(SceUID fd) { if (fd <= 0) return 0; for (int i = 0; i < NFD; i++) if (wfd[i] == fd) return 1; return 0; }
 static void fd_del(SceUID fd) { for (int i = 0; i < NFD; i++) if (wfd[i] == fd) wfd[i] = 0; }
 
+int cardio_wait_ms = CARDIO_WAIT_MS;   /* xfer in a game: shorter (the game / its HOME menu may hold the lock long) */
+/* low memory: how long a write waits for it to come back before the refusal. In the launcher the free memory dips
+ * for moments (WiFi: the net stack's buffers; the HOME menu overlay): a 136 KB push failed 80020190 2 of 5 times on
+ * the Slim (2026-12-11). xfer sets 2 s for its sessions in the launcher; in a game a shortage lasts: no wait. */
+int cardio_mem_wait_ms;   /* 0 outside xfer sessions: old behaviour for logs, shell, crash files */
+unsigned cardio_refused_user_kb, cardio_refused_kernel_kb, cardio_mem_waited;   /* free memory at the last refusal */
 static int begin(void) {
-	if (!mem_ok()) { cardio_refused_mem++; return (int)CARDIO_ERR_MEM; }
-	if (!cardio_lock(CARDIO_WAIT_MS)) { cardio_refused_busy++; return (int)CARDIO_ERR_BUSY; }
+	if (!mem_ok()) {
+		for (int w = 0; w < cardio_mem_wait_ms && !mem_ok(); w += 50) sceKernelDelayThread(50000);
+		if (!mem_ok()) {
+			cardio_refused_mem++; cardio_refused_user_kb = cardio_user_free_kb(); cardio_refused_kernel_kb = cardio_kernel_free_kb();
+			return (int)CARDIO_ERR_MEM;
+		}
+		cardio_mem_waited++;
+	}
+	if (!cardio_lock(cardio_wait_ms)) { cardio_refused_busy++; return (int)CARDIO_ERR_BUSY; }
 	return 0;
 }
+/* xfer's async writes (sceIoWriteAsync, not wrapped): the same guard, held until sceIoWaitAsync; then cardio_unlock */
+int cardio_begin(void) { return begin(); }
 
 SceUID __wrap_sceIoOpen(const char *file, int flags, SceMode mode) {
 	if (!is_card(file) || !(flags & (PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC | PSP_O_APPEND)))

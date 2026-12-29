@@ -32,5 +32,8 @@ install: $(OUTPUT)
 	@if ( test $(PREFIX) ); then { mkdir -p $(PREFIX)/share/psplinkusb && cp 50-psplink.rules $(PREFIX)/share/psplinkusb; } else { echo "Error: psp-config not found!"; exit 1; } fi
 	@echo "Done!"
 
+test: test_sysfs.c main.c
+	$(CC) $(CFLAGS) -o test_sysfs test_sysfs.c $(LIBS) && ./test_sysfs
+
 clean:
-	rm -f $(OUTPUT) *.o
+	rm -f $(OUTPUT) *.o test_sysfs

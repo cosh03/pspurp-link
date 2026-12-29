@@ -47,6 +47,7 @@
 #endif
 
 #include "psp_fileio.h"
+#include "../../wnet/plw_auth.h"
 
 #define MAX_FILES 256
 #define MAX_DIRS  256
@@ -96,6 +97,12 @@ struct DirHandle  open_dirs[MAX_DIRS];
 
 static libusb_context *usbctx = NULL;
 static libusb_device_handle *usbhdr = NULL;
+/* usbhdr is opened/closed by the hostfs thread; other threads (tunnel wake, async sockets) write to it only under
+   g_usbrw (read side) and, for writes meant for one connection, only while g_usbgen still names it. 2026-12-11 Street:
+   one tun_announce thread per HELLO wrote 300 ms later to a handle close_device had already released/closed
+   ("did not claim interface 0" from a new thread each time) during ~30 resets in 8 s. */
+static pthread_rwlock_t g_usbrw = PTHREAD_RWLOCK_INITIALIZER;
+static uint32_t g_usbgen = 1;   /* bumped on every open and close; 0 = "whatever is connected" for side writers */
 
 static int g_servsocks[MAX_ASYNC_CHANNELS];
 static int g_clientsocks[MAX_ASYNC_CHANNELS];
@@ -203,6 +210,177 @@ int is_dir(const char *path)
 	return ret;
 }
 
+/* ---- WiFi transport (WIFI.md): the USB bulk endpoints tunnelled over one TCP stream ----
+ * -W <port>: listen for a PSP (pspurp_wnet.prx) instead of opening USB. Frames: u32 (ep << 24 | len) + len bytes,
+ * one frame = one USB bulk transfer. A bulk read collects frames like libusb does: until the asked size or a short
+ * packet (frame length not a multiple of 512). */
+#define WIFI_DEV ((libusb_device_handle *) 1)
+int g_wifiport = 0;
+static int g_wlisten = -1, g_wsock = -1;
+static pthread_mutex_t g_wmtx = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char *g_wrem; static int g_wremlen, g_wremoff, g_wremcap, g_wremshort;
+char g_wcard[17];
+/* WiFi security (WIFI.md "Security"): listener bound to -A addr[/bits] (the hotspot), peers outside that subnet
+ * dropped; every PSP proves its per-card key (-K dir/<card>.key) before a frame moves. */
+static char g_wkeydir[PATH_MAX];
+static struct in_addr g_waddr; static int g_wbits = 24, g_waddrset;
+
+static int wifi_full(int fd, void *b, int n, int wr)
+{
+	int done = 0;
+	while(done < n)
+	{
+		int r = wr ? (int) send(fd, (char *) b + done, n - done, MSG_NOSIGNAL) : (int) recv(fd, (char *) b + done, n - done, 0);
+		if(r <= 0) { if(r < 0 && errno == EINTR) continue; return -1; }
+		done += r;
+	}
+	return done;
+}
+
+static int wifi_write(int ep, const char *bytes, int size)
+{
+	uint32_t hdr = LE32(((uint32_t) ep << 24) | (uint32_t) size);
+	int ret = size;
+	pthread_mutex_lock(&g_wmtx);
+	if(g_wsock < 0 || wifi_full(g_wsock, &hdr, 4, 1) < 0 || (size > 0 && wifi_full(g_wsock, (void *) bytes, size, 1) < 0))
+		ret = LIBUSB_ERROR_IO;
+	pthread_mutex_unlock(&g_wmtx);
+	return ret;
+}
+
+/* next frame into g_wrem; 0 ok, LIBUSB_ERROR_TIMEOUT, or LIBUSB_ERROR_NO_DEVICE (connection gone) */
+static int wifi_next_frame(int timeout)
+{
+	fd_set fds; struct timeval tv, *ptv = NULL;
+	uint32_t hdr;
+	if(g_wsock < 0) return LIBUSB_ERROR_NO_DEVICE;
+	FD_ZERO(&fds); FD_SET(g_wsock, &fds);
+	if(timeout > 0) { tv.tv_sec = timeout / 1000; tv.tv_usec = (timeout % 1000) * 1000; ptv = &tv; }
+	int r = select(g_wsock + 1, &fds, NULL, NULL, ptv);
+	if(r == 0) return LIBUSB_ERROR_TIMEOUT;
+	if(r < 0) return errno == EINTR ? LIBUSB_ERROR_TIMEOUT : LIBUSB_ERROR_NO_DEVICE;
+	if(wifi_full(g_wsock, &hdr, 4, 0) < 0) return LIBUSB_ERROR_NO_DEVICE;
+	hdr = LE32(hdr);
+	int len = hdr & 0xFFFFFF, ep = hdr >> 24;
+	if(ep != 0x81 || len > (1 << 20)) { fprintf(stderr, "wifi: bad frame ep %02X len %d\n", ep, len); return LIBUSB_ERROR_NO_DEVICE; }
+	if(len > g_wremcap) { g_wrem = realloc(g_wrem, len); g_wremcap = len; }
+	if(len > 0 && wifi_full(g_wsock, g_wrem, len, 0) < 0) return LIBUSB_ERROR_NO_DEVICE;
+	g_wremlen = len; g_wremoff = 0; g_wremshort = (len % 512) != 0 || len == 0;
+	return 0;
+}
+
+static int wifi_read(int ep, char *bytes, int size, int timeout)
+{
+	int got = 0;
+	(void) ep;
+	while(got < size)
+	{
+		if(g_wremoff >= g_wremlen)
+		{
+			if(got > 0 && g_wremshort) break;          /* the previous frame was a short packet: transfer done */
+			int r = wifi_next_frame(got > 0 ? 0 : timeout);
+			if(r < 0) return got > 0 ? got : (r == LIBUSB_ERROR_NO_DEVICE ? 0 : r);   /* 0 = "remote disconnected" */
+			if(g_wremlen == 0) break;                  /* zero-length packet */
+		}
+		int n = g_wremlen - g_wremoff; if(n > size - got) n = size - got;
+		memcpy(bytes + got, g_wrem + g_wremoff, n); g_wremoff += n; got += n;
+		if(g_wremoff >= g_wremlen && g_wremshort) break;
+	}
+	return got;
+}
+
+static int wifi_card_ok(const char *c)
+{
+	int n = 0;
+	for(; *c; c++, n++) if(!isalnum((unsigned char)*c) && *c != '_' && *c != '-') return 0;
+	return n > 0 && n <= 16;
+}
+
+/* key for a card: 0 ok, -1 none/unreadable/malformed */
+static int wifi_load_key(const char *card, uint8_t key[32])
+{
+	char p[PATH_MAX + 32], t[80] = {0};
+	snprintf(p, sizeof p, "%s/%s.key", g_wkeydir, card);
+	FILE *f = fopen(p, "r");
+	if(!f) return -1;
+	size_t n = fread(t, 1, sizeof t - 1, f); fclose(f); t[n] = 0;
+	return plw_parse_key(t, key);
+}
+
+static int wifi_rand(uint8_t *b, int n)
+{
+	int fd = open("/dev/urandom", O_RDONLY), d = 0;
+	if(fd < 0) return -1;
+	while(d < n) { int r = read(fd, b + d, n - d); if(r <= 0) { close(fd); return -1; } d += r; }
+	close(fd); return 0;
+}
+
+/* accept one PSP: "PLW2" u32 flags, char card[16], u8 cn[16], then the plw_auth.h challenge-response */
+static libusb_device_handle *wifi_wait(void)
+{
+	if(g_wlisten < 0)
+	{
+		struct sockaddr_in a; int one = 1;
+		g_wlisten = socket(AF_INET, SOCK_STREAM, 0);
+		setsockopt(g_wlisten, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+		setsockopt(g_wlisten, IPPROTO_IP, IP_FREEBIND, &one, sizeof one);   /* the hotspot address may come later */
+		memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(g_wifiport); a.sin_addr = g_waddr;
+		if(bind(g_wlisten, (struct sockaddr *) &a, sizeof a) < 0 || listen(g_wlisten, 1) < 0) { perror("wifi listen"); exit(1); }
+	}
+	fprintf(stderr, "wifi: waiting for a PSP on %s:%d (peers /%d, keys %s)...\n", inet_ntoa(g_waddr), g_wifiport,
+		g_wbits, g_wkeydir);
+	while(1)
+	{
+		struct sockaddr_in a; socklen_t al = sizeof a;
+		int s = accept(g_wlisten, (struct sockaddr *) &a, &al);
+		if(s < 0) { if(errno == EINTR) continue; perror("accept"); sleep(1); continue; }
+		char ip[16]; snprintf(ip, sizeof ip, "%s", inet_ntoa(a.sin_addr));   /* inet_ntoa: one static buffer */
+		uint32_t mask = g_wbits ? htonl(0xFFFFFFFFu << (32 - g_wbits)) : 0;
+		if(g_waddr.s_addr && ((a.sin_addr.s_addr ^ g_waddr.s_addr) & mask)) { fprintf(stderr, "wifi: %s: outside %s/%d, dropped\n", ip, inet_ntoa(g_waddr), g_wbits); close(s); continue; }
+		struct { char magic[4]; uint32_t flags; char card[16]; uint8_t cn[16]; } pre;
+		struct timeval tv = { 5, 0 };
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		if(wifi_full(s, &pre, 4, 0) < 0 || memcmp(pre.magic, "PLW", 3)) { fprintf(stderr, "wifi: %s: no PLW preamble, dropped\n", ip); close(s); continue; }
+		if(pre.magic[3] != '2') { fprintf(stderr, "wifi: %s: old pspurp_wnet (PLW%c, no auth): update the link, dropped\n", ip, pre.magic[3]); close(s); continue; }
+		if(wifi_full(s, (char *) &pre + 4, sizeof pre - 4, 0) < 0) { fprintf(stderr, "wifi: %s: short preamble, dropped\n", ip); close(s); continue; }
+		char card[17]; memcpy(card, pre.card, 16); card[16] = 0;
+		uint8_t key[32], sn[16], mac[32], got[32];
+		if(!wifi_card_ok(card)) { fprintf(stderr, "wifi: %s: bad card id, dropped\n", ip); close(s); continue; }
+		if(wifi_load_key(card, key) < 0)
+		{
+			fprintf(stderr, "wifi: %s: card %s: no key %s/%s.key (sync the PSP with PSPURP once), dropped\n", ip, card, g_wkeydir, card);
+			wifi_full(s, "PLWK", 4, 1); close(s); continue;
+		}
+		struct { char magic[4]; uint8_t sn[16]; uint8_t mac[32]; } ch;
+		if(wifi_rand(sn, 16) < 0) { perror("urandom"); close(s); continue; }
+		memcpy(ch.magic, "PLWS", 4); memcpy(ch.sn, sn, 16);
+		plw_mac(key, "PLW2 relay", pre.cn, sn, pre.card, ch.mac);
+		plw_mac(key, "PLW2 psp", sn, pre.cn, pre.card, mac);
+		memset(key, 0, sizeof key);
+		if(wifi_full(s, &ch, sizeof ch, 1) < 0 || wifi_full(s, got, 32, 0) < 0) { fprintf(stderr, "wifi: %s: card %s: no answer (wrong key on the PSP?), dropped\n", ip, card); close(s); continue; }
+		if(!plw_eq(mac, got, 32)) { fprintf(stderr, "wifi: %s: card %s: WRONG KEY, dropped\n", ip, card); close(s); sleep(1); continue; }
+		tv.tv_sec = 0; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		int one = 1, idle = 10, intvl = 3, cnt = 3;
+		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+		setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+		memcpy(g_wcard, card, 17);
+		fprintf(stderr, "wifi: PSP connected from %s, card %s, flags %08X, key ok\n", ip, g_wcard, LE32(pre.flags));
+		pthread_mutex_lock(&g_wmtx); g_wsock = s; g_wremlen = g_wremoff = 0; pthread_mutex_unlock(&g_wmtx);
+		return WIFI_DEV;
+	}
+}
+
+static void wifi_close(void)
+{
+	pthread_mutex_lock(&g_wmtx);
+	if(g_wsock >= 0) { shutdown(g_wsock, SHUT_RDWR); close(g_wsock); g_wsock = -1; }
+	pthread_mutex_unlock(&g_wmtx);
+	fprintf(stderr, "wifi: PSP gone\n");
+}
+
 /* Define wrappers for the usb functions we use which can set euid */
 int euid_usb_bulk_write(libusb_device_handle *dev, int ep, char *bytes, int size,
 	int timeout)
@@ -211,6 +389,7 @@ int euid_usb_bulk_write(libusb_device_handle *dev, int ep, char *bytes, int size
 
 	V_PRINTF(2, "Bulk Write dev %p, ep 0x%x, bytes %p, size %d, timeout %d\n",
 			dev, ep, bytes, size, timeout);
+	if(g_wifiport) return wifi_write(ep, bytes, size);
 
 	int ret = libusb_bulk_transfer(dev, ep, (unsigned char*)bytes, size, &wrbytes, timeout);
 	if (!ret)
@@ -228,6 +407,7 @@ int euid_usb_bulk_read(libusb_device_handle *dev, int ep, char *bytes, int size,
 
 	V_PRINTF(2, "Bulk Read dev %p, ep 0x%x, bytes %p, size %d, timeout %d\n",
 			dev, ep, bytes, size, timeout);
+	if(g_wifiport) return wifi_read(ep, bytes, size, timeout);
 	int ret = libusb_bulk_transfer(dev, ep, (unsigned char*)bytes, size, &rdbytes, timeout);
 	if (!ret)
 		ret = rdbytes;
@@ -327,14 +507,126 @@ libusb_device_handle *open_device(libusb_device *usbdev)
 	return ret;
 }
 
+/* Linux: the PSP's USB storage mode (054c:01c8 PSPURP / XMB, 02d2 PSP Go) must never see this program. With
+ * libusb's own device discovery running, the PSP left storage mode mid-write (xhci "reset high-speed USB
+ * device", lost FAT writes) at 23:54:47, 23:59:16 and 00:26:38 (Street 2026-12-10); with usbhostfs_pc stopped:
+ * 0 resets in 11 min of writes. So libusb runs without discovery / hotplug (LIBUSB_OPTION_WEAK_AUTHORITY, aka
+ * NO_DEVICE_DISCOVERY): the link device is found in sysfs (vendor/product files only) and only its node
+ * (/dev/bus/usb/BBB/DDD) is opened and wrapped; no reset either while a storage-mode PSP is on the bus. */
+#if defined(__linux__) && defined(LIBUSB_API_VERSION) && LIBUSB_API_VERSION >= 0x01000108
+#define SYSFS_DISCOVERY 1
+static int g_wrapfd = -1;   /* the node wrapped by libusb_wrap_sys_device: libusb_close does not close it */
+#endif
+
+#ifndef SYSFS_USB
+#define SYSFS_USB "/sys/bus/usb/devices"
+#endif
+static int sysfs_hex(const char *dir, const char *name, unsigned *v)
+{
+	char p[PATH_MAX], b[32];
+	snprintf(p, sizeof p, "%s/%s", dir, name);
+	FILE *f = fopen(p, "r");
+	if(!f) return -1;
+	int ok = fgets(b, sizeof b, f) != NULL;
+	fclose(f);
+	if(!ok) return -1;
+	char *e;
+	*v = (unsigned) strtoul(b, &e, 16);
+	return e == b ? -1 : 0;
+}
+static int sysfs_dec(const char *dir, const char *name, unsigned *v)
+{
+	char p[PATH_MAX], b[32];
+	snprintf(p, sizeof p, "%s/%s", dir, name);
+	FILE *f = fopen(p, "r");
+	if(!f) return -1;
+	int ok = fgets(b, sizeof b, f) != NULL;
+	fclose(f);
+	if(!ok) return -1;
+	char *e;
+	*v = (unsigned) strtoul(b, &e, 10);
+	return e == b ? -1 : 0;
+}
+/* first Sony device with one of the pids (0-terminated list) under root: 1 + bus/dev numbers, else 0 */
+int sysfs_find_sony(const char *root, const unsigned *pids, unsigned *bus, unsigned *dev)
+{
+	DIR *d = opendir(root);
+	if(!d) return 0;
+	struct dirent *e;
+	int found = 0;
+	while(!found && (e = readdir(d)) != NULL)
+	{
+		if(e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;   /* interfaces: "3-3:1.0" */
+		char dir[PATH_MAX];
+		unsigned vid, pid;
+		snprintf(dir, sizeof dir, "%s/%s", root, e->d_name);
+		if(sysfs_hex(dir, "idVendor", &vid) || vid != SONY_VID || sysfs_hex(dir, "idProduct", &pid)) continue;
+		for(const unsigned *p = pids; *p; p++)
+			if(*p == pid)
+			{
+				found = 1;
+				if(bus && sysfs_dec(dir, "busnum", bus)) found = 0;
+				if(dev && found && sysfs_dec(dir, "devnum", dev)) found = 0;
+				break;
+			}
+	}
+	closedir(d);
+	return found;
+}
+static const unsigned storage_pids[] = { 0x1c8, 0x2d2, 0 };
+int psp_storage_on_bus(void)
+{
+	return sysfs_find_sony(SYSFS_USB, storage_pids, NULL, NULL);
+}
+
+static double mono_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+#include "droplog.h"
+
+/* at most one USB reset per RESET_MIN_GAP s: a PSP that fails every connect would otherwise be reset 4x a second
+   (2026-12-11 Street: ~30 resets in 8 s, then the PSP died). *last = time of the last reset, 0 = never. */
+#define RESET_MIN_GAP 10.0
+static int reset_allowed(double now, double *last)
+{
+	if(*last > 0 && now - *last < RESET_MIN_GAP) return 0;
+	*last = now;
+	return 1;
+}
+
+/* seconds to wait before looking for the device again after a session of session_s seconds. Sessions shorter than
+   SHORT_SESSION in a row (failed magic/hello) back off 0, 1, 2, 4, 8, 8... s; a longer session resets the count. */
+#define SHORT_SESSION 2.0
+static int reconnect_backoff(double session_s, int *shorts)
+{
+	if(session_s >= SHORT_SESSION) { *shorts = 0; return 0; }
+	if(++*shorts < 2) return 0;
+	int n = *shorts - 2;
+	return n >= 3 ? 8 : 1 << n;
+}
+
+static double g_lastreset = 0;
 void close_device(libusb_device_handle *dev)
 {
+	if(dev == WIFI_DEV) { wifi_close(); return; }
 	if(dev)
 	{
 		libusb_release_interface(dev, 0);
-		libusb_reset_device(dev);
+		if(psp_storage_on_bus())   /* the PSP switched to USB storage: leave the bus alone */
+			;
+		else if(reset_allowed(mono_now(), &g_lastreset))
+			libusb_reset_device(dev);
+		else
+			fprintf(stderr, "Skipping USB reset (last one %.1f s ago)\n", mono_now() - g_lastreset);
 		libusb_close(dev);
 	}
+#ifdef SYSFS_DISCOVERY
+	if(g_wrapfd >= 0) { close(g_wrapfd); g_wrapfd = -1; }
+#endif
 }
 
 int gen_path(char *path, int dir)
@@ -2044,14 +2336,36 @@ static void tun_drop_client_locked(void)
 	if(g_tuncli >= 0) { close(g_tuncli); g_tuncli = -1; }
 }
 
-static void tun_wake(void)
+/* a bulk write from a thread other than the hostfs one: only to the connection gen names (0 = the current one), never
+   to a handle that is being or has been closed. Returns LIBUSB_ERROR_NO_DEVICE when that connection is gone. */
+static int usb_side_write(uint32_t gen, int ep, char *b, int n, int timeout)
+{
+	int r = LIBUSB_ERROR_NO_DEVICE;
+	pthread_rwlock_rdlock(&g_usbrw);
+	if(usbhdr && (gen == 0 || gen == g_usbgen)) r = euid_usb_bulk_write(usbhdr, ep, b, n, timeout);
+	pthread_rwlock_unlock(&g_usbrw);
+	return r;
+}
+
+/* the hostfs thread publishes a newly opened handle (or NULL before closing one); returns the previous handle */
+static libusb_device_handle *usb_publish(libusb_device_handle *h)
+{
+	pthread_rwlock_wrlock(&g_usbrw);
+	libusb_device_handle *old = usbhdr;
+	usbhdr = h;
+	if(++g_usbgen == 0) g_usbgen = 1;
+	pthread_rwlock_unlock(&g_usbrw);
+	return old;
+}
+
+static void tun_wake(uint32_t gen)
 {
 	char b[sizeof(struct AsyncCommand) + 1];
 	struct AsyncCommand *c = (struct AsyncCommand *) b;
 	c->magic = LE32(ASYNC_MAGIC);
 	c->channel = LE32(TUN_WAKE_CHAN);
 	b[sizeof(struct AsyncCommand)] = 'T';
-	if(usbhdr) euid_usb_bulk_write(usbhdr, 0x3, b, sizeof(b), 1000);
+	usb_side_write(gen, 0x3, b, sizeof(b), 1000);
 }
 
 void *tun_thread(void *arg)
@@ -2075,16 +2389,15 @@ void *tun_thread(void *arg)
 		g_tungen++;
 		pthread_mutex_unlock(&g_tunmtx);
 		printf("Tunnel client connected (gen %u)\n", g_tungen);
-		tun_wake();
+		tun_wake(0);
 	}
 	return NULL;
 }
 
 static void *tun_announce(void *arg)
 {
-	(void) arg;
 	usleep(300000);   /* the PSP queues its async receive right after the hello */
-	tun_wake();
+	tun_wake((uint32_t) (uintptr_t) arg);   /* only the connection that said hello: it may be closed by now */
 	return NULL;
 }
 
@@ -2194,7 +2507,61 @@ libusb_device_handle *wait_for_device(void)
 	libusb_device **devs;
 	libusb_device_handle *usbdev = NULL;
 
+	if(g_wifiport)
+	{
+		dl_poll(&g_dl, mono_now() + DL_SETTLE, 0, 0);   /* a WiFi session has nothing more to wait for */
+		usbdev = wifi_wait();
+		dl_open(&g_dl, mono_now(), NULL, 0, 0);
+		return usbdev;
+	}
 	fprintf(stderr, "waiting for device...\n");
+
+#ifdef SYSFS_DISCOVERY
+	while(!usbdev)
+	{
+		const unsigned want[] = { (unsigned) g_pid, 0 };
+		unsigned bus, dev;
+		int found = sysfs_find_sony(SYSFS_USB, want, &bus, &dev);
+		if(found)
+		{
+			char node[64];
+			snprintf(node, sizeof node, "/dev/bus/usb/%03u/%03u", bus, dev);
+			printf("Found Sony PSP device (%04x:%04x) at bus: %u device: %u\n", SONY_VID, g_pid, bus, dev);
+			int fd = open(node, O_RDWR | O_CLOEXEC);
+#ifndef NO_UID_CHECK
+			if(fd < 0 && errno == EACCES && seteuid(0) == 0 && setegid(0) == 0)
+			{
+				fd = open(node, O_RDWR | O_CLOEXEC);
+				restore_user_identity();
+			}
+#endif
+			if(fd < 0)
+				fprintf(stderr, "Permission error while opening the USB device (%s: %s).\n"
+				        "  On Linux you might need to install a udev config file (50-psplink.rules)\n", node, strerror(errno));
+			else if(libusb_wrap_sys_device(usbctx, (intptr_t) fd, &usbdev) || !usbdev)
+			{
+				usbdev = NULL;
+				close(fd);
+			}
+			else if(configure_usb(usbdev))
+			{
+				libusb_close(usbdev);
+				usbdev = NULL;
+				close(fd);
+			}
+			else
+			{
+				g_wrapfd = fd;
+				fprintf(stderr, "Connected to device\n");
+				dl_open(&g_dl, mono_now(), SYSFS_USB, bus, dev);
+				return usbdev;
+			}
+		}
+		dl_poll(&g_dl, mono_now(), found, dl_storage(SYSFS_USB, g_dl.port));
+		sleep(1);
+	}
+	return NULL;
+#endif
 
 	while(!usbdev)
 	{
@@ -2214,6 +2581,7 @@ libusb_device_handle *wait_for_device(void)
 					if (usbdev)
 					{
 						fprintf(stderr, "Connected to device\n");
+						dl_open(&g_dl, mono_now(), SYSFS_USB, libusb_get_bus_number(devs[i]), libusb_get_device_address(devs[i]));
 						libusb_free_device_list(devs, 1);
 						return usbdev;
 					}
@@ -2223,6 +2591,7 @@ libusb_device_handle *wait_for_device(void)
 
 		libusb_free_device_list(devs, 1);
 
+		dl_poll(&g_dl, mono_now(), 0, dl_storage(SYSFS_USB, g_dl.port));
 		/* Sleep for one second */
 		sleep(1);
 	}
@@ -2287,7 +2656,7 @@ void do_hostfs(struct HostFsCmd *cmd, int readlen)
 							   {
 								   /* announce the tunnel: the PSP only sends TUN_* to a host that woke it in this connection */
 								   pthread_t th;
-								   if(pthread_create(&th, NULL, tun_announce, NULL) == 0) pthread_detach(th);
+								   if(pthread_create(&th, NULL, tun_announce, (void *) (uintptr_t) g_usbgen) == 0) pthread_detach(th);
 							   }
 							   break;
 		case HOSTFS_CMD_OPEN:  if(handle_open(usbhdr, (struct HostFsOpenCmd *) cmd, readlen) < 0)
@@ -2403,6 +2772,7 @@ void do_async(struct AsyncCommand *cmd, int readlen)
 	{
 		data = (uint8_t *) cmd + sizeof(struct AsyncCommand);
 		unsigned int chan = LE32(cmd->channel);
+		if(chan == ASYNC_STDOUT) dl_stdout(&g_dl, data, readlen - (int)sizeof(struct AsyncCommand));
 		if((chan < MAX_ASYNC_CHANNELS) && (g_clientsocks[chan] >= 0))
 		{
 			int size = readlen - (int)sizeof(struct AsyncCommand);
@@ -2456,20 +2826,23 @@ int start_hostfs(void)
 {
 	uint32_t data[512/sizeof(uint32_t)];
 	int readlen;
+	int shorts = 0;
 
 	while(1)
 	{
 		init_hostfs();
 
-		usbhdr = wait_for_device();
+		usb_publish(wait_for_device());
 
 		if(usbhdr)
 		{
+			double t0 = mono_now();
 			uint32_t magic;
 
 			magic = LE32(HOSTFS_MAGIC);
 
-			if(euid_usb_bulk_write(usbhdr, 0x2, (char *) &magic, sizeof(magic), 1000) == sizeof(magic))
+			readlen = euid_usb_bulk_write(usbhdr, 0x2, (char *) &magic, sizeof(magic), 1000);
+			if(readlen == sizeof(magic))
 			{
 				while(1)
 				{
@@ -2493,6 +2866,7 @@ int start_hostfs(void)
 						fprintf(stderr, "Error could not read magic\n");
 						break;
 					}
+					dl_rx(&g_dl, mono_now(), time(NULL));
 
 					if(LE32(data[0]) == HOSTFS_MAGIC)
 					{
@@ -2531,9 +2905,15 @@ int start_hostfs(void)
 				}
 			}
 
-			close_device(usbhdr);
-			usbhdr = NULL;
+			dl_drop(&g_dl, mono_now(), time(NULL), readlen < 0 ? readlen : 0, g_drives[0].rootdir);
+			close_device(usb_publish(NULL));
 			tun_device_gone();
+			int wait = reconnect_backoff(mono_now() - t0, &shorts);
+			if(wait > 0)
+			{
+				fprintf(stderr, "%d short sessions in a row: waiting %d s before reconnecting\n", shorts, wait);
+				sleep(wait);
+			}
 		}
 
 		close_hostfs();
@@ -2576,7 +2956,7 @@ int parse_args(int argc, char **argv)
 	{
 		int ch;
 
-		ch = getopt(argc, argv, "vghndcmb:p:f:t:");
+		ch = getopt(argc, argv, "vghndcmb:p:f:t:W:A:K:");
 		if(ch == -1)
 		{
 			break;
@@ -2585,6 +2965,17 @@ int parse_args(int argc, char **argv)
 		switch(ch)
 		{
 			case 'v': g_verbose++;
+					  break;
+			case 'W': g_wifiport = atoi(optarg);
+					  break;
+			case 'A': {
+						  char t[64]; snprintf(t, sizeof t, "%s", optarg);
+						  char *sl = strchr(t, '/'); if(sl) { *sl = 0; g_wbits = atoi(sl + 1); }
+						  if(!inet_aton(t, &g_waddr) || g_wbits < 0 || g_wbits > 32) { fprintf(stderr, "-A: bad address %s\n", optarg); return 0; }
+						  g_waddrset = 1;
+					  }
+					  break;
+			case 'K': snprintf(g_wkeydir, sizeof g_wkeydir, "%s", optarg);
 					  break;
 			case 'b': g_baseport = atoi(optarg);
 					  break;
@@ -2613,6 +3004,12 @@ int parse_args(int argc, char **argv)
 
 	argc -= optind;
 	argv += optind;
+
+	if(g_wifiport && (!g_waddrset || !g_wkeydir[0]))
+	{
+		fprintf(stderr, "-W needs -A <hotspot addr[/bits]> and -K <keys dir> (WIFI.md Security)\n");
+		return 0;
+	}
 
 	if(argc > 0)
 	{
@@ -2661,6 +3058,9 @@ void print_help(void)
 	fprintf(stderr, "-v                : Set verbose mode\n");
 	fprintf(stderr, "-vv               : More verbose\n");
 	fprintf(stderr, "-b port           : Specify the base async port (default %d)\n", BASE_PORT);
+	fprintf(stderr, "-W port           : WiFi: wait for a PSP (pspurp_wnet.prx) on this TCP port instead of USB\n");
+	fprintf(stderr, "-A addr[/bits]    : WiFi: listen on this address only, accept PSPs from that subnet (required with -W)\n");
+	fprintf(stderr, "-K dir            : WiFi: per-PSP keys dir/<card id>.key, 64 hex (required with -W)\n");
 	fprintf(stderr, "-g                : Specify global bind for the sockets, as opposed to just localhost\n");
 	fprintf(stderr, "-p pid            : Specify the product ID of the PSP device\n");
 	fprintf(stderr, "-d                : Print GDB transfers\n");
@@ -3337,11 +3737,8 @@ void *async_thread(void *arg)
 								}
 							}
 
-							if(usbhdr)
-							{
-								cmd->channel = LE32(i);
-								euid_usb_bulk_write(usbhdr, 0x3, buf, readbytes+sizeof(struct AsyncCommand), 10000);
-							}
+							cmd->channel = LE32(i);
+							usb_side_write(0, 0x3, buf, readbytes+sizeof(struct AsyncCommand), 10000);
 						}
 						else
 						{
@@ -3375,7 +3772,13 @@ int main(int argc, char **argv)
 	if(parse_args(argc, argv))
 	{
 		pthread_t thid;
+#ifdef SYSFS_DISCOVERY
+		/* no enumeration / hotplug monitor: libusb never touches a device we did not open (see close_device) */
+		libusb_set_option(NULL, LIBUSB_OPTION_WEAK_AUTHORITY);   /* before init, default context (libusb >= 1.0.24) */
+		int usberr = libusb_init(NULL);                          /* usbctx stays NULL = that default context */
+#else
 		int usberr = libusb_init(&usbctx);
+#endif
 		if (usberr) {
 			printf("USB initialization failed: %d\n", usberr);
 			return 1;

@@ -1,5 +1,5 @@
 /* crashtest.prx: a user PRX for pspurp-link checks. Writes to stdout/stderr (F3), then with argv[1] == "crash"
- * stores to address 0 from a nested call (F4: EPC in crash_here, ra in run). No libc. BSD. */
+ * stores to address 0 from a nested call (F4: EPC in crash_here, ra in run); with "exitgame" calls sceKernelExitGame. No libc. BSD. */
 #include <pspkernel.h>
 #include <string.h>
 PSP_MODULE_INFO("PURPCrashTest", 0, 1, 0);
@@ -19,6 +19,11 @@ __attribute__((noinline)) static int run(SceSize a, void *p) {
 		out(1, "crashtest: storing to address 0 now\n");
 		sceKernelDelayThread(300000);
 		crash_here((volatile int *)0, 0x1234);
+	}
+	if (!strcmp(arg1, "exitgame")) {   /* a quit that bypasses the launcher's exit code (like the HOME dialog's Quit) */
+		out(1, "crashtest: sceKernelExitGame now (-> XMB from the launcher)\n");
+		sceKernelDelayThread(300000);
+		sceKernelExitGame();
 	}
 	out(1, "crashtest: done, thread exits (link stays)\n");
 	return 0;

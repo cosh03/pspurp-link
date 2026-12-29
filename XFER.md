@@ -18,7 +18,21 @@ PC tool --TCP 127.0.0.1:10008--> usbhostfs_pc (host/usbhostfs_pc, our fork) --US
   `xfer_chunk` KB, default 256, into `xfer_bufs` (3) 64-byte aligned buffers, direct USB receives, no bounce
   copy) while thread `PURPXferWrite` parses and writes ms0: (USB and the memory stick overlap). Buffers come
   from user memory in the launcher, kernel memory first inside a game (smaller), and are freed after the session.
-  Replies are batched (8 KB) and flushed when the writer has nothing to do for 20 ms.
+  The writer's 32 KB stack comes from kernel partition 1 when that keeps cardio's floor + the stack + 16 KB, else
+  from partition 4 (`stackMpid` 4; the Media Engine's memory, zeroed at every ME boot / resume, so only a fallback;
+  a user-memory stack is refused for a kernel thread, 800200D1), and xfer's partition-1 allocations always leave
+  cardio's 64 KB kernel floor + a partition-1 writer stack + 16 KB: over WiFi the net
+  modules leave the kernel ~94 KB, and a kernel writer stack there made every write of the session fail 80020190
+  (Slim 2026-12-11). The session line in link.log ends with `write <K>[ x2], writer stack p<1|4>`.
+  Replies are batched (8 KB) and flushed as soon as the writer has no queued data (before 2026-12-10: after 20 ms
+  of idle, which every request/answer round trip paid), and at least every 0.5 s while it is busy.
+- File data goes through a 128 KB aligned gather buffer (32 KB in a game). With a second one (when memory allows:
+  launcher user memory above the floor, else kernel memory) a file bigger than one piece is written with
+  `sceIoWriteAsync` (async thread at the writer's priority) while the next piece is copied + CRC'd; the card lock
+  and the link IO lock stay held while a write is in flight and are let go before the writer waits for data.
+- An idle client is polled at ~12 Hz for 30 s, then ~5 Hz (one 20 ms TUN_RECV per poll). A client that replaces
+  the session's client: its first data (≤ 4 KB, its HELLO) is kept and served by the next session at once; after a
+  session ended by EOF a client already waiting is served without waiting for the next wake (≤ 5 s before).
 - Runs in every link mode (dev and `user`), independent of the shell flag; `xfer=0` in link.ini turns it off.
   Shell command `xfer` prints the last session's stats (time in open/write/close/rename/chstat, waits).
 
@@ -49,12 +63,16 @@ Every message: `u32 magic 0x31465850 ("PXF1"), u16 type, u16 flags, u32 seq, u32
 R_RESULT `{i32 status, u32 crc, u64 bytes, u32 ms}` + path. R_ENTRY `{i32 status, u32 mode(1=dir), u64 size,
 u32 mtime, u32 crc}` + name. R_DONE `{i32 status, u32 count}`. Status: 0, a PSP kernel error 0x8001xxxx (newlib
 errno: 02 not found, 1C card full, ...) or 0x8F58000n: 1 bad path, 2 busy (running game's folder), 3 CRC
-mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root, 9 value out of range, 10 clock sync off, 11 no space, 12 rename across folders.
+mismatch, 4 short, 5 resume offset mismatch, 6 protocol, 8 delete too close to the root, 9 value out of range, 10 clock sync off, 11 no space, 12 rename across folders, 13 skipped (PF_IFOK after a failed file).
 
 PUT flags: 1 verify CRC32 (zlib), 2 set mtime, 4 no `.part` (write the final name; for a staging folder the
 caller renames itself), 8 read back from the card and CRC again, 16 sceIoSync after the file, 32 `<path>` is known not to exist
 (skip removing it before the rename), 64 keep the partial file if the session ends mid-file (resume), 128 (v4) DIRECT:
 with 32 + 2, no 64/4, inside a journaled batch: write the final name straight away (no `.part`, no rename).
+256 (v5) IFOK: skip the file (status 0x8F58000D, its data read and dropped) when any PUT since the last SBEGIN /
+BATCH failed. The PC sends a game's provisional manifest, the deletes, its files and its final manifest (IFOK) in
+ONE stream: the final manifest never lands over files that failed (before: 3 batches + a delete round, each with
+its lookups, journal, verify). Links below 5 ignore unknown flags, so the PC sends IFOK only to version 5+.
 
 ## Safety rules (PSP side)
 

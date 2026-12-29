@@ -48,7 +48,9 @@ unsigned cardio_user_free_kb(void);
 unsigned cardio_kernel_free_kb(void);
 extern volatile unsigned cardio_refused_mem, cardio_refused_busy;
 int  link_usb_up(char *out, int n);     /* USB: bus start, hostfs start, activate PID 0x1C9 */
-int  link_usb_down(char *out, int n);   /* USB: deactivate, hostfs stop, bus stop */
+int  link_usb_down(char *out, int n);   /* USB: deactivate, hostfs stop, bus stop (a WiFi session is cut first) */
+int  link_net_hold(void);               /* usb_hostfs.c (net_xport.c): cut WiFi, refuse attaches; 1 = one was attached */
+void link_net_release(void);            /* attaches allowed again (link_usb_up) */
 void link_loadexec(const char *eboot, int argc, char **argv);   /* stops our USB, LoadExecVSHMs2 */
 void link_status(void (*out)(const char *line));
 
@@ -89,6 +91,7 @@ void exc_release(void);
 int link_usb_register(void);
 int link_usb_unregister(void);
 int usb_connected(void);
+int link_via_net(void);   /* 1: the PC talks over WiFi (pspurp_wnet), 0: USB */
 int usbAsyncWrite(unsigned int chan, const void *data, int len);
 int psplinkSetK1(int k1);
 #endif

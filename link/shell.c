@@ -243,19 +243,25 @@ static char *launcher_path(char *b) {
 	strcat(b, "/EBOOT.PBP");
 	return b;
 }
-static int c_reset(int argc, char **argv) {
-	(void)argc; (void)argv;
-	char *av[2] = { g_bootfile, g_cwd };
-	sh("Resetting pspurp-link (%s)\n", g_bootfile);
-	link_loadexec(g_bootfile, 2, av);
-	return OK;
-}
 static int c_exit(int argc, char **argv) {
 	(void)argc; (void)argv;
 	static char l[PSPURP_HOME_MAX + 16];
 	char *av[2] = { launcher_path(l), "pspurp-return=dev" };
 	sh("Exiting to the PSPURP launcher (%s)\n", l);
 	link_loadexec(l, 2, av);
+	return OK;
+}
+static int c_reset(int argc, char **argv) {
+	/* The plain link (bootstrap EBOOT) never starts pspurp_wnet: a `reset` over WiFi left the PSP with no link
+	 * at all until a power cycle (Slim, 2026-12-11). Over WiFi it restarts the PSPURP launcher instead, which
+	 * brings the WiFi link back; `reset` over the cable is unchanged. */
+	if (link_via_net()) {
+		sh("reset over WiFi: the plain link has no WiFi (the PSP would be unreachable), restarting the launcher instead\n");
+		return c_exit(argc, argv);
+	}
+	char *av[2] = { g_bootfile, g_cwd };
+	sh("Resetting pspurp-link (%s)\n", g_bootfile);
+	link_loadexec(g_bootfile, 2, av);
 	return OK;
 }
 static int c_exec(int argc, char **argv) {
@@ -406,7 +412,7 @@ static const struct { const char *name, *syn; int min; int (*f)(int, char **); c
 	{"cp", NULL, 2, c_cp, "src dst"}, {"cpr", NULL, 2, c_cpr, "srcdir dstdir  copy a tree (+ sync, timing)"},
 	{"rmr", NULL, 1, c_rmr, "dir  delete a tree (not under ms0:/PSP)"}, {"rm", "del", 1, c_rm, "file"}, {"rmdir", "rd", 1, c_rmdir, "dir"},
 	{"mkdir", "md", 1, c_mkdir, "dir"}, {"rename", "mv", 2, c_rename, "old new"},
-	{"reset", "r", 0, c_reset, "restart the plain link (bootstrap EBOOT): clean user memory"},
+	{"reset", "r", 0, c_reset, "restart the plain link (bootstrap EBOOT): clean user memory (over WiFi: the launcher)"},
 	{"exit", "launcher", 0, c_exit, "LoadExec the PSPURP launcher"},
 	{"link", "version", 0, c_link, "pspurp-link flags + state"},
 	{"scrshot", "ss", 1, c_scrshot, "host0:/x.bmp [pri] [force]  screenshot (BMP; refused during movies unless force)"},

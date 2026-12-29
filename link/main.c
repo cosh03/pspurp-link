@@ -91,7 +91,7 @@ int g_xfer = 1;
 extern int g_tun_req_kb;                   /* xfer engine (link.ini xfer=0 turns it off) */
 static void log_path(char *p, int n, const char *name) { fmt(p, n, "%s%s", g_bootdir, name); }
 /* One writer at a time: the PSP's FAT driver is not safe for two handles on one file (HW 2026-12-04,
- * ~/psp-easyrpg/fattest: 3 threads open/APPEND/close on one file lost 23% of the lines and leaked clusters; with
+ * fattest: 3 threads open/APPEND/close on one file lost 23% of the lines and leaked clusters; with
  * a rename between them: ghost directory entries, a cross-linked directory, another file's cluster freed). The
  * main, power, crash, xfer and shell threads all log, so the buffer AND the file go through logsema, with a
  * timeout: a line that can't get it in 200 ms is dropped, a flush that can't get it in 1 s keeps the buffer for
@@ -210,16 +210,18 @@ int link_usb_up(char *out, int n) {
 	int b = sceUsbStart(HOSTFSDRIVER_NAME, 0, 0);          /* [USB] our function driver (usb_hostfs.c start_func) */
 	int c = sceUsbActivate(HOSTFSDRIVER_PID);              /* [USB] PID 0x1C9 on the bus: the PC sees 054c:01c9 */
 	usb_on = 1;
+	link_net_release();                                    /* pspurp_wnet may attach again (its event flags exist) */
 	if (out) fmt(out, n, "bus start %08X, hostfs start %08X, activate %08X, state %03X", a, b, c, sceUsbGetState());
 	return c;
 }
 int link_usb_down(char *out, int n) {
+	int w = link_net_hold();   /* WiFi session cut before stop_func deletes what it runs on (net_xport.c) */
 	int s = sceUsbGetState();
 	int a = (s & PSP_USB_ACTIVATED) ? sceUsbDeactivate(HOSTFSDRIVER_PID) : 0;   /* [USB] */
 	int b = sceUsbStop(HOSTFSDRIVER_NAME, 0, 0);                                 /* [USB] usb_hostfs.c stop_func */
 	int c = sceUsbStop(PSP_USBBUS_DRIVERNAME, 0, 0);                             /* [USB] bus driver */
 	usb_on = 0;
-	if (out) fmt(out, n, "state %03X: deactivate %08X, hostfs stop %08X, bus stop %08X", s, a, b, c);
+	if (out) fmt(out, n, "state %03X: deactivate %08X, hostfs stop %08X, bus stop %08X%s", s, a, b, c, w ? ", wifi session cut" : "");
 	return b;
 }
 
@@ -386,7 +388,10 @@ static int loadexec_thread(SceSize a, void *p) {
 	prm.args = le.n;
 	prm.argp = le.args;
 	prm.key = "game";
-	sceKernelSuspendAllUserThreads();
+	/* no sceKernelSuspendAllUserThreads() here: LoadExec suspends them itself, after every user module's
+	 * module_reboot_before. Suspended first, the net libraries' (and pspurp_wnet's) reboot-before waited on their
+	 * own suspended threads: the shell's `exit` over WiFi froze the Slim in the launcher (2026-12-11 09:07, no
+	 * 'reboot:' line in wnet.log, power switch needed) */
 	int r = sceKernelLoadExecVSHMs2(le.eboot, &prm);   /* [LOADEXEC] */
 	logf_("loadexec failed %08X", r);
 	if (g_cfg.usb) link_usb_up(b, sizeof b);

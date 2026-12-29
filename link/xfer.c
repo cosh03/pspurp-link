@@ -23,8 +23,9 @@ int usbAsyncReadWithTimeout(unsigned int chan, unsigned char *data, int len, int
 void usbAsyncFlush(unsigned int chan);
 
 #define XF_MAGIC   0x31465850u   /* "PXF1" */
-#define XF_VERSION 4   /* 2: HELLO carries card space; STATFS; PF_KEEP. 3: BATCH (totals for the PSP's progress window).
-                        * 4: streamed batches: SBEGIN (journal = verify list) + PF_DIRECT + SCOMMIT, RECOVER, HELLO flag 2 */
+#define XF_VERSION 5   /* 2: HELLO carries card space; STATFS; PF_KEEP. 3: BATCH (totals for the PSP's progress window).
+                        * 4: streamed batches: SBEGIN (journal = verify list) + PF_DIRECT + SCOMMIT, RECOVER, HELLO flag 2
+                        * 5: PF_IFOK (a file written only when no file of the batch failed before it) */
 
 enum { T_HELLO = 1, T_PUT, T_DELETE, T_MKDIR, T_RENAME, T_MANIFEST, T_STAT, T_GET, T_SYNC, T_CLEAN, T_BYE, T_PING, T_CLOCK, T_STATFS, T_BATCH,
        T_SBEGIN, T_SCOMMIT, T_RECOVER };
@@ -38,6 +39,8 @@ enum { R_HELLO = 0x81, R_RESULT, R_ENTRY, R_DONE, R_DATA, R_CLOCK, R_STATFS };
 #define PF_NEW      0x20   /* the PC knows <path> does not exist: skip removing it before the rename */
 #define PF_KEEP     0x40   /* keep a partial file when the session ends mid-file (resume); default: delete it */
 #define PF_DIRECT   0x80   /* v4, with PF_NEW + PF_MTIME, inside a journaled batch: write the final name (no .part, no rename) */
+#define PF_IFOK     0x100  /* v5: skip this file (XE_SKIP, data read and dropped) when a PUT since the last SBEGIN / BATCH
+                            * failed: e.g. a game's final manifest after its files, in the same stream */
 /* the batch journal (v4): the PC's verify list, written before the batch's first file. Entries: u64 size, u32 crc,
  * u32 mtime, u16 flags (JF_*), u16 path length, path. A file written straight to its final name only counts as
  * complete once its mtime is set (the last step), so after a crash / power loss the next SBEGIN or RECOVER removes
@@ -70,6 +73,13 @@ static const char *jnl_path(void) {
 #define XE_ROOT     0x8F580008   /* recursive delete too close to the root */
 #define XE_XDIR     0x8F58000C   /* rename across folders (the FAT driver would rename in place) */
 #define XE_RANGE    0x8F580009
+#define XE_SKIP     0x8F58000D   /* PF_IFOK: an earlier file of the batch failed, this one was not written */
+static int g_batch_err;          /* a PUT failed since the last SBEGIN / BATCH (PF_IFOK) */
+/* the card guard refused a write (lock busy / low memory, cardio.c): in a game every following PUT of the batch fails
+ * the same way at once (HW F2 2026-12-10: in Winter's Night a small push got no answer for 60 s: 30 s lock waits) */
+static int g_card_refused;
+extern int cardio_wait_ms, cardio_mem_wait_ms;
+extern unsigned cardio_refused_user_kb, cardio_refused_kernel_kb, cardio_mem_waited;
 
 struct xhdr { unsigned magic; unsigned short type, flags; unsigned seq, plen; } __attribute__((packed));
 
@@ -229,7 +239,8 @@ static void mkdirs(const char *path, int include_last) {
 }
 
 /* ---- statistics (shell `xfer`) ---- */
-struct xstat { int last_recv; unsigned sessions, files, direct, recovered, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96]; };
+struct xstat { int last_recv; unsigned sessions, files, direct, recovered, bytes, errors, ms, t_open, t_write, t_close, t_rename, t_meta, t_wait_usb, t_wait_w, recvs; int last_err; char err_path[96];
+	unsigned n_dirs, us_dopen, us_dread, us_dclose, n_flush, us_flush; };   /* listings (MANIFEST) and answer flushes, microseconds */
 static struct xstat st_last, st;
 
 /* ---- session ---- */
@@ -243,7 +254,12 @@ static unsigned char *wbuf;
 static int wfill;
 static void wflush(void);
 static int nbufs, chunk;
-static SceUID mem_blocks[2] = { -1, -1 };
+static SceUID mem_blocks[3] = { -1, -1, -1 };
+/* a second gather buffer (when memory allows): a file bigger than one piece is written with sceIoWriteAsync while the
+ * next piece is copied + CRC'd (the CPU work and the card write overlap; before, they ran one after the other and the
+ * copy + CRC took ~25 % of a big file's time). Card lock + link IO lock stay held while a write is in flight. */
+static unsigned char *wbuf2;
+static int w_pend;          /* bytes of the async write in flight (0 = none) */
 static SceUID sem_free = -1, sem_full = -1;
 static SceUID xfer_th, writer_th;
 static int q_idx[8], q_len[8], q_head, q_tail;     /* full queue (receiver -> writer) */
@@ -254,7 +270,16 @@ static unsigned char scratch[32 * 1024] __attribute__((aligned(64)));   /* hashi
 
 static void free_bufs(void);
 #define XFER_USER_LEFT_KB 1536
+/* the writer thread's stack (see writer_create). Only from the main kernel partition when that keeps cardio's floor:
+ * over WiFi the net modules (and then the link's ring) left partition 1 ~94 KB free, and a 32 KB stack there put it
+ * at 62 KB, under cardio's 64 KB kernel floor: every card write of the session was refused 80020190 (Slim
+ * 2026-12-11, 890 KB push, link.log "last at free user 1567 KB, kernel 62 KB"). */
+#define WRITER_STACK 0x8000
+/* kernel memory xfer may take: never below cardio's floor (64 KB) + the writer's stack when it is a kernel one + slack,
+ * else its own buffers make every write of the session fail */
+#define XFER_KERNEL_LEFT_KB (64 + WRITER_STACK / 1024 + 16)
 static void *alloc_aligned(int part, int size, int slot) {
+	if (part == 1 && cardio_kernel_free_kb() < (unsigned)((size + 64) / 1024 + XFER_KERNEL_LEFT_KB)) return NULL;
 	SceUID id = sceKernelAllocPartitionMemory(part, "PURPXfer", PSP_SMEM_High, size + 64, NULL);
 	if (id < 0) return NULL;
 	mem_blocks[slot] = id;
@@ -294,7 +319,11 @@ static int alloc_bufs(void) {
 			if (!wbuf && (launcher || parts[1 - pi] == 1)) wbuf = alloc_aligned(parts[1 - pi], WBUF, 1);
 			if (!wbuf && !launcher) { WBUF = 32 * 1024; wbuf = alloc_aligned(2, WBUF, 1); }
 			if (!wbuf) { free_bufs(); continue; }
-			if (!launcher) logf_("xfer: buffers %dK x %d (partition %d) + write %dK", c / 1024, n, parts[pi], WBUF / 1024);
+			wbuf2 = NULL; w_pend = 0;
+			if (!launcher) wbuf2 = alloc_aligned(1, WBUF, 2);   /* a game's user memory: never */
+			else if (cardio_user_free_kb() >= (unsigned)(WBUF / 1024 + XFER_USER_LEFT_KB)) wbuf2 = alloc_aligned(2, WBUF, 2);
+			if (!wbuf2 && launcher) wbuf2 = alloc_aligned(1, WBUF, 2);
+			if (!launcher) logf_("xfer: buffers %dK x %d (partition %d) + write %dK%s", c / 1024, n, parts[pi], WBUF / 1024, wbuf2 ? " x2" : "");
 			return 0;
 		}
 		if (!launcher && c <= 128 * 1024 && want_n > 2) want_n = 2;
@@ -302,8 +331,8 @@ static int alloc_bufs(void) {
 	return -1;
 }
 static void free_bufs(void) {
-	for (int i = 0; i < 2; i++) if (mem_blocks[i] >= 0) { sceKernelFreePartitionMemory(mem_blocks[i]); mem_blocks[i] = -1; }
-	nbufs = 0;
+	for (int i = 0; i < 3; i++) if (mem_blocks[i] >= 0) { sceKernelFreePartitionMemory(mem_blocks[i]); mem_blocks[i] = -1; }
+	nbufs = 0; wbuf2 = NULL;
 }
 
 /* ---- output (PSP -> PC), batched ---- */
@@ -313,7 +342,9 @@ static unsigned o_last;   /* last flush (ms) */
 static void o_flush(void) {
 	o_last = now_ms();
 	if (!olen || o_dead) { olen = 0; return; }
+	unsigned t0 = sceKernelGetSystemTimeLow();
 	int r = tun_send(obuf, olen, g_gen);
+	st.us_flush += sceKernelGetSystemTimeLow() - t0; st.n_flush++;
 	if (r != olen) { o_dead = 1; g_stop = 1; }
 	olen = 0;
 }
@@ -370,6 +401,7 @@ static struct {
 	unsigned crc, want_crc, mtime, seq, flags, t0;
 	int err;                 /* != 0: discard the rest of the data, report err */
 	int jnl;                 /* this "file" is the batch journal (SBEGIN's verify list) */
+	int async;               /* the fd's async thread got the writer's priority (first sceIoWriteAsync) */
 	char path[240], part[248];
 } put;
 /* v4 journal state. g_jnl_active: this session wrote a journal, PF_DIRECT is allowed. g_jnl_clean: the journal on the
@@ -381,7 +413,9 @@ static int g_jnl_active, g_jnl_clean;
 static const char *put_tmp(void) { return (put.flags & PF_NOPART) ? put.path : put.part; }
 /* session ended mid-file (cancel, link lost, sleep, LoadExec): close it and delete it, so no half file holds
  * card space; with PF_KEEP the PC wants to resume it by offset later */
+static void wwait(void);
 static void put_abort(void) {
+	wwait();
 	if (!put.active) return;
 	if (put.fd >= 0) { if (put.flags & PF_KEEP) wflush(); sceIoClose(put.fd); }
 	if (!(put.flags & PF_KEEP) && put.path[0]) sceIoRemove(put_tmp());
@@ -414,13 +448,30 @@ static void put_finish(void) {
 		if (r < 0) status = r; else if (n != put.size || ((put.flags & PF_CRC) && c != put.want_crc)) status = XE_CRC;
 	}
 	/* any failure while writing (bad data, card full, I/O error): the half file goes, it only holds space */
-	if (status && status != XE_PATH && status != XE_BUSY && status != XE_RESUME && put.path[0]) sceIoRemove(tmp);
+	if (status && status != XE_PATH && status != XE_BUSY && status != XE_RESUME && status != XE_SKIP && put.path[0])
+		sceIoRemove(tmp);
+	if (status) g_batch_err = 1;
+	if (status == (int)0x80010010 || status == (int)0x80020190) g_card_refused = status;
 	if (!status && !(put.flags & PF_NOPART)) {
 		t = now_ms();
-		if (!(put.flags & PF_NEW)) sceIoRemove(put.path);   /* FAT rename does not replace */
-		int r = sceIoRename(put.part, put.path);
+		/* FAT rename does not replace. The old file is moved aside, not removed, until the new one has its name: a
+		 * remove-then-rename whose rename was refused (low memory guard 80020190, HW Slim 2026-12-11) lost the
+		 * destination. A crash in between leaves <dest>.part.old next to <dest>.part (the PC sees both). */
+		char old[sizeof put.part + 4]; int moved = 0;
+		if (!(put.flags & PF_NEW)) {
+			fmt(old, sizeof old, "%s.old", put.part);
+			sceIoRemove(old);
+			int r0 = sceIoRename(put.path, old);
+			if (r0 >= 0) moved = 1;
+			else if (r0 != (int)0x80010002) status = r0;   /* not there: a plain rename; else keep the old file */
+		}
+		if (!status) {
+			int r = sceIoRename(put.part, put.path);
+			if (r < 0) { status = r; if (moved) sceIoRename(old, put.path); }   /* the old file back under its name */
+			else if (moved) sceIoRemove(old);
+		}
 		st.t_rename += now_ms() - t;
-		if (r < 0) status = r;
+		if (status) { g_batch_err = 1; if (status == (int)0x80010010 || status == (int)0x80020190) g_card_refused = status; }
 	}
 	if (!status && (put.flags & PF_MTIME) && put.mtime) {
 		t = now_ms();
@@ -469,6 +520,8 @@ static void put_begin(unsigned seq, unsigned flags, const unsigned char *pl, int
 	if (off > size) { put.err = XE_PROTO; goto check_end; }
 	if (!path_ok(put.path)) { put.err = XE_PATH; goto check_end; }
 	if (busy(put.path)) { put.err = XE_BUSY; goto check_end; }
+	if ((flags & PF_IFOK) && g_batch_err) { put.err = XE_SKIP; goto check_end; }
+	if (g_card_refused && !in_launcher()) { put.err = g_card_refused; goto check_end; }
 	const char *tmp = (flags & PF_NOPART) ? put.path : put.part;
 	unsigned t = now_ms();
 	if (off) {
@@ -510,7 +563,39 @@ check_end:
 	if (put.err && put.fd >= 0) { sceIoClose(put.fd); put.fd = -1; }
 	if (!put.left) put_finish();
 }
+int cardio_begin(void);
+/* the async write in flight (if any) is done: its result counts like a sync write's; the card lock goes */
+static void wwait(void) {
+	if (!w_pend) return;
+	unsigned t = now_ms();
+	SceInt64 res = 0;
+	int r = sceIoWaitAsync(put.fd, &res);
+	st.t_write += now_ms() - t;
+	cardio_unlock();
+	int n = w_pend; w_pend = 0;
+	if (r < 0 || res != n) { if (!put.err) put.err = r < 0 ? r : res < 0 ? (int)res : (int)XE_SIZE; return; }
+	put.done += n; st.bytes += n;
+	if (xs && !put.jnl) { xs_begin(); xs->fdone += n; xs->done += n; xs_end(); }
+}
+/* a full gather buffer mid-file: written async when there is a second buffer, the next piece goes to that one */
+static void wflush_full(void) {
+	wwait();
+	if (!wbuf2 || put.err || put.fd < 0 || put.jnl) { wflush(); return; }
+	if (!put.async) {   /* the fd's async thread runs at the writer's priority (in a game, the game's threads would
+	                     * starve a lower one while the writer waits for it) */
+		sceIoChangeAsyncPriority(put.fd, sceKernelGetThreadCurrentPriority());
+		put.async = 1;
+	}
+	int e = cardio_begin();
+	if (e) { put.err = e; wfill = 0; return; }
+	int r = sceIoWriteAsync(put.fd, wbuf, wfill);
+	if (r < 0) { cardio_unlock(); put.err = r; wfill = 0; return; }
+	w_pend = wfill;
+	unsigned char *b = wbuf; wbuf = wbuf2; wbuf2 = b;
+	wfill = 0;
+}
 static void wflush(void) {
+	wwait();
 	if (wfill && !put.err && put.fd >= 0) {
 		unsigned t = now_ms();
 		int w = sceIoWrite(put.fd, wbuf, wfill);
@@ -530,7 +615,7 @@ static void put_data(const unsigned char *p, int n) {
 		while (n > 0) {
 			int k = WBUF - wfill; if (k > n) k = n;
 			memcpy(wbuf + wfill, p, k); wfill += k; p += k; n -= k;
-			if (wfill == WBUF) wflush();
+			if (wfill == WBUF) wflush_full();
 		}
 	}
 	if (!put.left) put_finish();
@@ -643,12 +728,17 @@ static int jnl_settle(int *removed) {
 static int manifest_dir(unsigned seq, const char *root, const char *rel, unsigned flags, int depth, int *count) {
 	char p[256];
 	fmt(p, sizeof p, rel[0] ? "%s/%s" : "%s", root, rel);
+	unsigned t0 = sceKernelGetSystemTimeLow();
 	SceUID d = sceIoDopen(p);
+	st.us_dopen += sceKernelGetSystemTimeLow() - t0; st.n_dirs++;
 	if (d < 0) return d;
 	SceIoDirent e;
 	for (;;) {
 		memset(&e, 0, sizeof e);
-		if (sceIoDread(d, &e) <= 0) break;
+		t0 = sceKernelGetSystemTimeLow();
+		int dr = sceIoDread(d, &e);
+		st.us_dread += sceKernelGetSystemTimeLow() - t0;
+		if (dr <= 0) break;
 		if (!strcmp(e.d_name, ".") || !strcmp(e.d_name, "..")) continue;
 		char r[256]; fmt(r, sizeof r, rel[0] ? "%s/%s" : "%s%s", rel, e.d_name);
 		int isdir = FIO_S_ISDIR(e.d_stat.st_mode);
@@ -658,7 +748,9 @@ static int manifest_dir(unsigned seq, const char *root, const char *rel, unsigne
 		(*count)++;
 		if (isdir && (flags & MF_RECURSIVE) && depth < 16) manifest_dir(seq, root, r, flags, depth + 1, count);
 	}
+	t0 = sceKernelGetSystemTimeLow();
 	sceIoDclose(d);
+	st.us_dclose += sceKernelGetSystemTimeLow() - t0;
 	return 0;
 }
 static void do_get(unsigned seq, const unsigned char *pl, int n) {
@@ -693,10 +785,65 @@ static void do_get(unsigned seq, const unsigned char *pl, int n) {
 }
 static void str_arg(char *d, int dn, const unsigned char *s, int n) { if (n > dn - 1) n = dn - 1; memcpy(d, s, n); d[n] = 0; }
 
+/* Deletes, file by file: each one cost 2-3 FAT lookups (remove <path>, remove <path>.part and, for a missing path,
+ * rmdir), each a scan of the folder in the FAT driver: 1000 deletes took 47-59 s on the Street, even of files that were
+ * not there. From the 2nd delete in a row into one folder, ONE listing of the folder says which names exist (a 32-bit
+ * hash per entry, folders marked): a missing name is answered without touching the card, a file costs one remove (its
+ * .part only when listed), a folder one rmdir. The listing is trusted for 2 s (the launcher may write there meanwhile;
+ * a stale "exists" only costs a failed remove) and only for plain ASCII names without '~' (short-name aliases,
+ * Shift-JIS bytes: the old way). Any other command forgets it (a PUT / MKDIR / RENAME changes folders). */
+#define DC_MAX 1024
+enum { DC_UNKNOWN, DC_MISSING, DC_FILE, DC_DIR };
+static char dc_dir[240];
+static int dc_state;                 /* 0 none, 1 one delete seen in dc_dir, 2 listed */
+static int dc_n, dc_full;            /* names listed; more than DC_MAX entries (names unknown) */
+static unsigned dc_t, dc_h[DC_MAX];  /* listing time; name hash, | 1 for folders */
+static unsigned dc_hash(const char *s) {   /* FNV-1a, ASCII case folded (FAT names are case-insensitive) */
+	unsigned h = 2166136261u;
+	for (; *s; s++) { unsigned c = (unsigned char)*s; if (c >= 'A' && c <= 'Z') c |= 0x20; h = (h ^ c) * 16777619u; }
+	return h & ~1u;
+}
+static int dc_plain(const char *s) { for (; *s; s++) if ((unsigned char)*s >= 0x80 || *s == '~') return 0; return 1; }
+static int dc_find(const char *name) {
+	if (dc_state != 2 || dc_full || !dc_plain(name)) return DC_UNKNOWN;
+	unsigned h = dc_hash(name); int k = DC_MISSING;
+	for (int i = 0; i < dc_n; i++)
+		if ((dc_h[i] & ~1u) == h) { if (k != DC_MISSING) return DC_UNKNOWN; k = (dc_h[i] & 1) ? DC_DIR : DC_FILE; }
+	return k;
+}
+/* the folder of p listed when worth it; returns the name part of p (NULL: not cacheable) */
+static const char *dc_prepare(const char *p) {
+	const char *s = strrchr(p, '/');
+	int l = s ? (int)(s - p) : -1;
+	if (l <= 0 || l >= (int)sizeof dc_dir) return NULL;
+	if (dc_state == 0 || strncmp(dc_dir, p, l) || dc_dir[l]) {
+		memcpy(dc_dir, p, l); dc_dir[l] = 0; dc_state = 1;
+		return NULL;
+	}
+	if (dc_state == 2 && now_ms() - dc_t > 2000) dc_state = 1;
+	if (dc_state == 1) {
+		dc_n = dc_full = 0; dc_t = now_ms();
+		SceUID d = sceIoDopen(dc_dir);
+		if (d == (SceUID)0x80010002) { dc_state = 2; return s + 1; }   /* no folder: nothing in it */
+		if (d < 0) return NULL;
+		static SceIoDirent e;
+		for (;;) {
+			memset(&e, 0, sizeof e);
+			if (sceIoDread(d, &e) <= 0) break;
+			if (dc_n < DC_MAX) dc_h[dc_n++] = dc_hash(e.d_name) | (FIO_S_ISDIR(e.d_stat.st_mode) ? 1u : 0u);
+			else dc_full = 1;
+		}
+		sceIoDclose(d);
+		dc_state = 2;
+	}
+	return s + 1;
+}
+
 static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 	char p[240];
 	unsigned t0 = now_ms();
 	if (h->type != T_PUT) TR("cmd %u type %u flags %02X len %d", h->seq, h->type, h->flags, n);
+	if (h->type != T_DELETE) dc_state = 0;
 	switch (h->type) {
 	case T_HELLO: {
 		unsigned long long fr = 0, tot = 0; unsigned cl = 0;
@@ -736,6 +883,7 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		unsigned files = 0; unsigned long long bytes = 0;
 		if (n >= 12) { memcpy(&files, pl, 4); memcpy(&bytes, pl + 4, 8); }
 		xs_new_batch(files, bytes, (const char *)pl + 12, n - 12);
+		g_batch_err = 0; g_card_refused = 0;
 		if (!files) { xs_begin(); if (xs) xs->state = XS_DONE; xs_end(); }   /* an empty batch */
 		o_result(h->seq, n >= 12 ? 0 : XE_PROTO, 0, 0, 0, NULL);
 		break; }
@@ -744,6 +892,7 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 		if (n < 16) { o_result(h->seq, XE_PROTO, 0, 0, 0, NULL); o_flush(); g_stop = 1; break; }
 		memcpy(&files, pl, 4); memcpy(&bytes, pl + 4, 8); memcpy(&ll, pl + 12, 4);
 		xs_new_batch(files, bytes, (const char *)pl + 16, n - 16);
+		g_batch_err = 0; g_card_refused = 0;
 		if (!files) { xs_begin(); if (xs) xs->state = XS_DONE; xs_end(); }
 		TR("sbegin %u files %u list %u: settle old journal (clean %d)", h->seq, files, ll, g_jnl_clean);
 		int rm, r = jnl_settle(&rm);
@@ -786,9 +935,15 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 			else { SceIoStat s; r = sceIoGetstat(p, &s); if (r >= 0) r = FIO_S_ISDIR(s.st_mode) ? rm_tree(p, &cnt) : sceIoRemove(p); }
 		} else {
 			char q[248]; fmt(q, sizeof q, "%s.part", p);
-			r = sceIoRemove(p);
-			if (sceIoRemove(q) >= 0 && r < 0) r = 0;
-			if (r < 0) { int d = sceIoRmdir(p); if (d >= 0) r = 0; }
+			const char *nm = dc_prepare(p);
+			int k = nm ? dc_find(nm) : DC_UNKNOWN, kq = DC_UNKNOWN;
+			if (nm) { char qn[248]; fmt(qn, sizeof qn, "%s.part", nm); kq = dc_find(qn); }
+			if (k == DC_DIR) r = sceIoRmdir(p);
+			else {
+				r = k == DC_MISSING ? (int)0x80010002 : sceIoRemove(p);
+				if (kq != DC_MISSING && sceIoRemove(q) >= 0 && r < 0) r = 0;
+				if (r < 0 && k == DC_UNKNOWN) { int d = sceIoRmdir(p); if (d >= 0) r = 0; }
+			}
 		}
 		o_result(h->seq, r < 0 ? r : 0, 0, cnt, now_ms() - t0, p);
 		break; }
@@ -810,8 +965,18 @@ static void do_cmd(const struct xhdr *h, const unsigned char *pl, int n) {
 			for (int i = 0; !r && i < lp; i++) if (lc(p[i]) != lc(q[i])) r = XE_XDIR;
 		}
 		if (!r) {
-			if (h->flags & RF_OVERWRITE) sceIoRemove(q);
-			r = sceIoRename(p, q);
+			/* overwrite: the old q aside first, back if the rename fails (never remove-then-rename: see put_finish) */
+			char old[248]; int moved = 0;
+			if (h->flags & RF_OVERWRITE) {
+				fmt(old, sizeof old, "%s.old", q);
+				sceIoRemove(old);
+				int r0 = sceIoRename(q, old);
+				if (r0 >= 0) moved = 1; else if (r0 != (int)0x80010002) r = r0;
+			}
+			if (!r) {
+				r = sceIoRename(p, q);
+				if (r < 0 && moved) sceIoRename(old, q); else if (moved) sceIoRemove(old);
+			}
 		}
 		o_result(h->seq, r < 0 ? r : 0, 0, 0, now_ms() - t0, p);
 		break; }
@@ -886,13 +1051,20 @@ static void parse(unsigned char *d, int n) {
 }
 
 static volatile int w_io;   /* the writer holds the link's IO lock */
+/* the async card write in flight is done and the IO lock goes (before the writer waits for data, at a stop) */
+static void w_release(void) {
+	if (!w_io) return;
+	wwait();
+	w_io = 0; link_io_unlock();
+}
 static int writer_thread(SceSize args, void *argp) {
 	(void)args; (void)argp;
 	for (;;) {
-		SceUInt tmo = 20000;
 		unsigned t = now_ms();
-		int r = sceKernelWaitSema(sem_full, 1, &tmo);
-		if (r < 0) { o_flush(); r = sceKernelWaitSema(sem_full, 1, NULL); }
+		int r = sceKernelPollSema(sem_full, 1);
+		/* nothing queued: the answers go out NOW (a request's answer waited up to 20 ms for an idle timeout before),
+		 * a card write in flight is finished, then wait for data */
+		if (r < 0) { w_release(); o_flush(); r = sceKernelWaitSema(sem_full, 1, NULL); }
 		st.t_wait_w += now_ms() - t;
 		if (r < 0) break;
 		int i = q_idx[q_head], n = q_len[q_head]; q_head = (q_head + 1) % 8;
@@ -900,23 +1072,57 @@ static int writer_thread(SceSize args, void *argp) {
 		/* every Memory Stick write of the session (PUT open / write / close / rename, DELETE, RENAME, CLEAN,
 		 * MKDIR) happens inside parse: under the link's IO lock (shell file commands take it too; xfer_stop takes
 		 * it before it cuts this thread off, so a write is never killed half way and the .part is never closed or
-		 * removed while a write to it is still running) */
-		if (!g_stop) { link_io_lock(0); w_io = 1; parse(bufs[i], n); w_io = 0; link_io_unlock(); }
+		 * removed while a write to it is still running). An async write still in flight keeps it held (w_release). */
+		if (!g_stop) {
+			if (!w_io) { link_io_lock(0); w_io = 1; }
+			parse(bufs[i], n);
+			if (!w_pend || g_stop) w_release();
+		}
 		f_idx[f_tail] = i; f_tail = (f_tail + 1) % 8;
 		sceKernelSignalSema(sem_free, 1);
 	}
-	if (put.active) { link_io_lock(0); w_io = 1; put_abort(); w_io = 0; link_io_unlock(); }
+	if (put.active) { if (!w_io) { link_io_lock(0); w_io = 1; } put_abort(); }
+	w_release();
 	o_flush();
 	return 0;
 }
 
+/* the writer thread: its stack from kernel partition 1 when that leaves cardio's floor + slack, else from partition 4.
+ * Partition 4 (0x88300000, 1 MB) is the Media Engine's memory: me_wrapper boots the ME image there (at boot and on
+ * every resume from sleep) and zeroes the rest of it up to 0x88400000 (uOFW me_wrapper.c decompressAndRunMeImage),
+ * and games' audio / video codecs run on the ME out of it. A writer (idle PC sessions keep it for hours) parked
+ * there across a sleep or next to the ME's data is a crash waiting. Since the WiFi ring left partition 1
+ * (net_xport.c) partition 1 has room for the stack in the launcher; partition 4 stays the fallback (2026-12-11).
+ * A user memory stack (stackMpid 2) is refused for a kernel thread: 800200D1 (HW Slim 2026-12-11). */
+static int writer_stack_part;   /* partition of the current writer's stack (session log) */
+static SceUID writer_create(void) {
+	int prio = in_launcher() ? 0x21 : 0x18;
+	if (cardio_kernel_free_kb() >= (unsigned)XFER_KERNEL_LEFT_KB) {   /* stack + floor + 16 KB */
+		SceUID t = sceKernelCreateThread("PURPXferWrite", writer_thread, prio, WRITER_STACK, 0, NULL);
+		if (t >= 0) { writer_stack_part = 1; return t; }
+	}
+	if (sceKernelPartitionMaxFreeMemSize(4) >= WRITER_STACK + 4096) {
+		SceKernelThreadOptParam o; o.size = sizeof o; o.stackMpid = 4;
+		SceUID t = sceKernelCreateThread("PURPXferWrite", writer_thread, prio, WRITER_STACK, 0, &o);
+		if (t >= 0) { writer_stack_part = 4; return t; }
+		logf_("xfer: writer stack in partition 4 refused (%08X): partition 1", t);
+	}
+	writer_stack_part = 1;
+	return sceKernelCreateThread("PURPXferWrite", writer_thread, prio, WRITER_STACK, 0, NULL);
+}
+
+static unsigned char carry[4096];   /* see session(): a takeover client's first data */
+static int carry_len;
+static unsigned carry_gen;
 static void session(void) {
 	memset(&st, 0, sizeof st);
 	TR("session start (journal clean %d)", g_jnl_clean);
 	unsigned t0 = now_ms();
-	g_stop = 0; o_dead = 0; olen = 0; hgot = pgot = in_payload = 0; put.active = 0; put.fd = -1;
+	g_stop = 0; o_dead = 0; g_batch_err = 0; g_card_refused = 0;
+	cardio_wait_ms = in_launcher() ? 30000 : 2000; cardio_mem_wait_ms = in_launcher() ? 2000 : 0; olen = 0; hgot = pgot = in_payload = 0; put.active = 0; put.fd = -1;
+	dc_state = 0;       /* the folder listing of deletes (another session / USB storage may have changed the card) */
 	g_jnl_active = 0;   /* a journal of an earlier session waits (consistent) until the next SBEGIN / RECOVER */
-	if (alloc_bufs() < 0) { logf_("xfer: no memory for buffers"); return; }
+	if (alloc_bufs() < 0) { logf_("xfer: no memory for buffers"); carry_len = 0; return; }
 	sem_free = sceKernelCreateSema("PURPXferFree", 0, nbufs, nbufs, NULL);
 	sem_full = sceKernelCreateSema("PURPXferFull", 0, 0, 8, NULL);
 	q_head = q_tail = f_head = f_tail = 0;
@@ -924,12 +1130,21 @@ static void session(void) {
 	/* in the launcher the writer runs just BELOW its UI thread (0x20), at 0x21: at 0x18 the copy + CRC + Memory Stick work took
 	 * every spare cycle and the launcher's screen froze for the whole transfer; it still gets each frame's idle
 	 * time (the launcher waits for the vblank). In a game it keeps 0x18 (the game's threads may never idle). */
-	SceUID wt = sceKernelCreateThread("PURPXferWrite", writer_thread, in_launcher() ? 0x21 : 0x18, 0x8000, 0, NULL);
+	SceUID wt = writer_create();
 	writer_th = wt;
 	sceKernelStartThread(wt, 0, NULL);
 	int end = 0;
 	unsigned last_data = now_ms();
 	g_gen = 0;
+	if (carry_len > 0 && carry_len <= chunk) {   /* the first data of a client that took over the last session */
+		sceKernelWaitSema(sem_free, 1, NULL);
+		int i = f_idx[f_head]; f_head = (f_head + 1) % 8;
+		memcpy(bufs[i], carry, carry_len);
+		g_gen = carry_gen; st.recvs++;
+		q_idx[q_tail] = i; q_len[q_tail] = carry_len; q_tail = (q_tail + 1) % 8;
+		sceKernelSignalSema(sem_full, 1);
+	}
+	carry_len = 0;
 	while (!end) {
 		unsigned t = now_ms();
 		sceKernelWaitSema(sem_free, 1, NULL);
@@ -937,7 +1152,10 @@ static void session(void) {
 		int i = f_idx[f_head]; f_head = (f_head + 1) % 8;
 		unsigned gen = 0;
 		int r = g_stop ? TUN_EOF : link_quiet() ? -3 : tun_recv(bufs[i], chunk, 20, &gen);
-		if (r > 0 && g_gen && gen != g_gen) r = TUN_EOF;   /* another client: this session is over */
+		if (r > 0 && g_gen && gen != g_gen) {   /* another client: this session is over; its first data (a HELLO) is */
+			if (r <= (int)sizeof carry) { memcpy(carry, bufs[i], r); carry_len = r; carry_gen = gen; }   /* kept */
+			r = TUN_EOF;
+		}
 		if (r > 0) {
 			if (!g_gen) g_gen = gen;
 			st.recvs++; last_data = now_ms();
@@ -949,7 +1167,10 @@ static void session(void) {
 		sceKernelSignalSema(sem_free, 1);
 		if (r == 0) {
 			if (!g_gen) g_gen = gen;
-			if (now_ms() - last_data > 2000) sceKernelDelayThread(180000);   /* idle client: poll at ~5 Hz */
+			/* idle client: poll at ~12 Hz for half a minute (a sync's next request after its planning pause waited
+			 * ~100 ms on average at 5 Hz), then at ~5 Hz */
+			unsigned idle = now_ms() - last_data;
+			if (idle > 2000) sceKernelDelayThread(idle > 30000 ? 180000 : 60000);
 			continue;
 		}
 		st.last_recv = r;
@@ -962,6 +1183,7 @@ static void session(void) {
 	writer_th = -1;
 	sceKernelDeleteSema(sem_free); sceKernelDeleteSema(sem_full);
 	sem_free = sem_full = -1;
+	int had_wbuf2 = wbuf2 != NULL;
 	free_bufs();
 	if (xs && xs->state == XS_ACTIVE) {   /* the session ended: a file cut off = an error, else done */
 		xs_begin();
@@ -970,18 +1192,23 @@ static void session(void) {
 		xs_end();
 	}
 	st.ms = now_ms() - t0; st.sessions = st_last.sessions + 1;
-	st_last = st;
+	st_last = st; cardio_wait_ms = 30000; cardio_mem_wait_ms = 0;
 	{
 		extern int g_tun_err, g_tun_err_a, g_tun_err_b; extern unsigned g_tun_us_cmd, g_tun_us_data;
 		logf_("xfer: session end: last recv %d, tun err %d (%08X, %d); usb cmd %u ms, data %u ms",
 		      st.last_recv, g_tun_err, g_tun_err_a, g_tun_err_b, g_tun_us_cmd / 1000, g_tun_us_data / 1000);
 		g_tun_err = 0; g_tun_us_cmd = g_tun_us_data = 0;
 	}
-	logf_("xfer: session %u: %u files (%u direct, %u recovered), %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d",
-	      st.sessions, st.files, st.direct, st.recovered, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs);
-	if (cardio_refused_mem || cardio_refused_busy)
-		logf_("card: writes refused so far: %u low memory, %u lock busy (free user %u KB, kernel %u KB)",
-		      cardio_refused_mem, cardio_refused_busy, cardio_user_free_kb(), cardio_kernel_free_kb());
+	logf_("xfer: session %u: %u files (%u direct, %u recovered), %u bytes, %u errors (last %08X %s), %u ms; open %u write %u close %u rename %u meta %u, writer idle %u, chunk %dK x%d, write %dK%s, writer stack p%d",
+	      st.sessions, st.files, st.direct, st.recovered, st.bytes, st.errors, st.last_err, st.err_path, st.ms, st.t_open, st.t_write, st.t_close, st.t_rename, st.t_meta, st.t_wait_w, chunk / 1024, nbufs,
+	      WBUF / 1024, had_wbuf2 ? " x2" : "", writer_stack_part);
+	if (st.n_dirs || st.n_flush)
+		logf_("xfer: session %u listings: %u folders, dopen %u dread %u dclose %u ms; %u answer flushes %u ms",
+		      st.sessions, st.n_dirs, st.us_dopen / 1000, st.us_dread / 1000, st.us_dclose / 1000, st.n_flush, st.us_flush / 1000);
+	if (cardio_refused_mem || cardio_refused_busy || cardio_mem_waited)
+		logf_("card: writes refused so far: %u low memory (last at free user %u KB, kernel %u KB), %u lock busy, %u waited out a dip; now free user %u KB, kernel %u KB",
+		      cardio_refused_mem, cardio_refused_user_kb, cardio_refused_kernel_kb, cardio_refused_busy, cardio_mem_waited,
+		      cardio_user_free_kb(), cardio_kernel_free_kb());
 	log_flush();
 }
 
@@ -999,6 +1226,18 @@ static int xfer_thread(SceSize args, void *argp) {
 		/* USB down (sleep, LoadExec, unplug): the event flags are gone and the read fails AT ONCE. Never spin
 		 * here: a busy loop at this priority starved the kernel and froze every LoadExec and suspend. */
 		if (link_quiet() || !usb_connected()) { sceKernelDelayThread(250000); continue; }
+		if (carry_len > 0) {   /* a client took the last session over: serve it now, not after the next wake */
+			if (tun_host_gen == usb_conn_gen()) { session(); continue; }
+			carry_len = 0;
+		}
+		/* the last session ended because its client closed or the relay dropped it for a newer one: a client that is
+		 * already waiting (the newer one; its wake may have come while the old session ran) is served now, not
+		 * after the next wake / the 5 s probe (its HELLO waits 6.5 s, then it reconnects) */
+		if (st_last.last_recv == TUN_EOF && tun_host_gen == usb_conn_gen()) {
+			st_last.last_recv = 0;
+			unsigned gen;
+			if (tun_recv(scratch, 0, 0, &gen) == 0) { session(); continue; }
+		}
 		int w = usbAsyncReadWithTimeout(TUN_WAKE_CHAN, c, sizeof c, 5000000);
 		if (g_quit) break;
 		if (link_quiet() || !usb_connected()) { sceKernelDelayThread(250000); continue; }

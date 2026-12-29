@@ -20,6 +20,7 @@
 #include <pspusbbus.h>
 #include "usbhostfs.h"
 #include "usbasync.h"
+#include "link.h"   /* logf_ */
 
 int psplinkSetK1(int k1);
 
@@ -252,8 +253,11 @@ int func28(int arg1, int arg2, int arg3)
 }
 
 /* Attach callback, speed 1=full, 2=hi  */
+#include "net_xport.c"
+
 int usb_attach(int speed, void *arg2, void *arg3)
 {
+	if(g_xport) g_net_up = 0;   /* the cable came in: USB takes over (cleanup in usb_thread: no waits in a callback) */
 	DEBUG_PRINTF("usb_attach: speed %d, a2 %p, a3 %p\n", speed, arg2, arg3);
 	sceKernelSetEventFlag(g_mainevent, USB_EVENT_ATTACH);
 
@@ -308,6 +312,7 @@ int async_req_done(struct UsbdDeviceReq *req, int arg2, int arg3)
 /* Setup a bulkin request */
 int set_bulkin_req(void *data, int size)
 {
+	if(g_xport) return net_set_bulkin(data, size);
 	sceKernelDcacheWritebackRange(data, size);
 	memset(&g_bulkin_req, 0, sizeof(g_bulkin_req));
 	g_bulkin_req.endp = &endp[1];
@@ -321,6 +326,7 @@ int set_bulkin_req(void *data, int size)
 /* Setup a bulkout request */
 int set_bulkout_req(void *data, int size)
 {
+	if(g_xport) return net_set_bulkout(data, size);
 	u32 addr;
 	u32 blockaddr;
 	u32 topaddr;
@@ -666,6 +672,7 @@ int send_hello_cmd(void)
 /* Setup a async request */
 int set_ayncreq(void *data, int size)
 {
+	if(g_xport) return 0;   /* NET: async frames arrive through pspurpLinkNetRx */
 	u32 addr;
 	u32 blockaddr;
 	u32 topaddr;
@@ -696,6 +703,12 @@ int set_ayncreq(void *data, int size)
 int usb_connected(void)
 {	
 	return g_connected;
+}
+
+/* the PC is on the WiFi transport (pspurp_wnet.prx), not the cable */
+int link_via_net(void)
+{
+	return g_xport;
 }
 
 char async_data[512] __attribute__((aligned(64)));
@@ -1051,7 +1064,14 @@ int usb_thread(SceSize size, void *argp)
 			sceKernelExitDeleteThread(0);
 		}
 
-		if(result & USB_EVENT_DETACH)
+		if((result & USB_EVENT_DETACH) && g_xport)
+		{
+			/* the USB bus's detach (cable or charger out) while WiFi is the transport: not ours. Handling it
+			 * dropped the hostfs connection under a live TCP session = shell/xfer silent until Off/On (HW Slim
+			 * 2026-12-10 21:09: cable out at 21:09:46). The NET detach clears g_xport before it raises DETACH. */
+			logf_("usb: cable detach ignored, WiFi is the transport");
+		}
+		else if(result & USB_EVENT_DETACH)
 		{
 			g_connected = 0;
 			retry_async = 0;
@@ -1115,6 +1135,7 @@ int usb_thread(SceSize size, void *argp)
 		if(result & USB_EVENT_ATTACH)
 		{
 			uint32_t magic;
+			if(g_xport && !g_net_up) net_drop_for_usb();
 			g_connected = 0;
 			retry_async = 0;
 			sceKernelClearEventFlag(g_mainevent, ~USB_EVENT_CONNECT);

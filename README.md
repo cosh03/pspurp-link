@@ -17,6 +17,8 @@ driver, so the PC side is still `usbhostfs_pc` and `host0:` on the PSP), plus:
   atomic `.part` → rename, free-space check before a push, cut-off files deleted (or resumed on request), manifests
   with CRCs, pulls. Protocol and design: [XFER.md](XFER.md).
 - **clock**: read/set the PSP's RTC (UTC), time zone and summer time, for the app's "Keep the PSP's clock correct".
+- **Says why a connection ended**: `usbhostfs_pc` writes one dated `LINK up` / `LINK down` line per connection with the
+  port, the cause and the last battery level (`grep LINK`; `host/usbhostfs_pc/droplog.h`).
 - **Power-safe**: its own power callback takes USB down before a suspend and back up after the resume, so the PSP
   sleeps and wakes normally with the link loaded (stock PSPLink's extras break sleep for the rest of the power cycle).
 - **Two modes**: `user` (the everyday link the PSPURP launcher and HOME menu load when the cable is in: USB +

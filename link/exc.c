@@ -124,7 +124,7 @@ static void save_stack(unsigned t) {
 	if (fd >= 0) sceIoClose(fd);
 	fmt(l, sizeof l, "Stack dump - %s (%d bytes from sp 0x%08X)", p, w, sp);
 	rep_add(l);
-	rep_add("Thread halted (pspurp-link): `reset` restarts the link, `exit` the PSPURP launcher");
+	rep_add("Thread halted (pspurp-link); handed on to the PSPURP menu (back to the launcher) when it runs, else `reset` restarts the link, `exit` the PSPURP launcher");
 	if (linked) {
 		fmt(p, sizeof p, "host0:/crash/crash-%u.txt", t);
 		fd = sceIoOpen(p, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
@@ -133,6 +133,25 @@ static void save_stack(unsigned t) {
 }
 
 static void out_sh(const char *l) { sh("%s\n", l); }
+
+/* After the report the crash goes on to the PSPURP menu plugin (library PspurpCrash, as the card lock in cardio.c):
+ * it logs it to menu.log and LoadExecs the launcher (pspurp-return=crash), or halts in the launcher / without one.
+ * Our handler is registered after the menu's and so comes first in the system's chain; without this hand-on a
+ * game crash in developer mode stayed halted on its screen. Only the first crash of a boot is handed on. No menu
+ * plugin (PSPLink-only boot): the thread stays halted for `reset` / `exit` as before. */
+void *sctrlHENFindFunction(const char *modname, const char *libname, u32 nid);
+static void hand_on(int count) {
+	if (count != 1) return;
+	int (*ret)(const unsigned *, int, const char *) =
+		(int (*)(const unsigned *, int, const char *))sctrlHENFindFunction("pspurp_menu", "PspurpCrash", 0x39739F30);
+	if (!ret) { logf_("crash: no pspurp_menu crash return: thread halted"); log_flush(); return; }
+	volatile struct PsplinkContext *c = g_last;
+	unsigned r[6] = { (unsigned)c->thid, c->regs.cause, c->regs.epc, c->regs.r[31], c->regs.badvaddr, c->regs.r[29] };
+	int rc = ret(r, 6, "pspurp-link");
+	logf_("crash: handed to pspurp_menu (%d)%s", rc, rc == 0 ? ": it returns to the launcher or halts" : "");
+	if (usb_connected()) sh("crash: handed to pspurp_menu (%d)\n", rc);
+	log_flush();
+}
 void exc_print(void (*out)(const char *line)) {
 	if (!g_count) { out("No exception occurred"); return; }
 	char *s = rep;
@@ -161,6 +180,7 @@ static int report_thread(SceSize a, void *p) {
 			exc_print(out_sh);
 		}
 		log_flush();
+		hand_on(g_count);
 	}
 	return 0;
 }
